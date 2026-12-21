@@ -1138,3 +1138,8 @@ tr.fila-cambio td { background: var(--warn-bg); }
 .mov-form .seg { flex-wrap: nowrap; }
 .mov-form .seg button { white-space: nowrap; }
 .archivo-acc { flex-wrap: wrap; }
+/* Extractos: lo que falta subir */
+.falta-lista, .falta-ok { display: flex; gap: 8px; align-items: flex-start; }
+.falta-lista { color: var(--warn); }
+.falta-lista .i, .falta-ok .i { flex: none; margin-top: 2px; }
+.falta-ok { color: var(--pos); }

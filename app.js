@@ -657,6 +657,17 @@ function vCuentas(el) {
 //  Extractos de la semana: se leen y se cruzan en el navegador
 // ---------------------------------------------------------------------------
 const TIPO_ARCH = { archivo: 'Archivo de tesorería', banco: 'Extracto', pagos: 'Órdenes de pago', recibos: 'Recibos emitidos', cartera: 'Cheques en cartera', emitidos: 'Cheques emitidos', liquidacion: 'Liquidación de comex', desconocido: 'No reconocido' };
+// Lo que falta subir para conciliar completo
+function faltantes(sub, libro) {
+  const tiene = (t) => sub.archivos.some(a => a.tipo === t);
+  const out = CUENTAS.filter(c => !sub.archivos.some(a => a.tipo === 'banco' && a.cuenta === c.id)).map(c => 'extracto de ' + c.nombre);
+  if (!libro && !tiene('archivo')) out.unshift('archivo de tesorería');
+  if (!tiene('pagos')) out.push('órdenes de pago (Pagos)');
+  if (!tiene('recibos')) out.push('recibos emitidos');
+  if (!tiene('cartera')) out.push('cheques en cartera');
+  if (!tiene('emitidos')) out.push('cheques emitidos del Galicia');
+  return out;
+}
 async function vExtractos(el) {
   if (!LB.info) await cargarLibro().catch(() => null);
   if (!S.subida) {
@@ -671,7 +682,7 @@ async function vExtractos(el) {
   const tiene = (t) => sub.archivos.some(a => a.tipo === t);
   const libro = LB.info && LB.info.version;
   const cerrada = (S.tablero?.semanas || []).find(s => s.desde === sub.desde && s.hasta === sub.hasta && s.estado === 'cerrada');
-  const faltanCtas = CUENTAS.filter(c => !sub.archivos.some(a => a.tipo === 'banco' && a.cuenta === c.id));
+  const faltan = faltantes(sub, libro);
   el.innerHTML = `<div class="encabezado"><div><h1>Extractos de la semana</h1><p>Subí todos los archivos juntos, tal como se descargan: los extractos de cada banco y las bajadas del sistema.${libro ? ' El archivo de tesorería ya está en la app, con los movimientos cargados.' : ' También el archivo de tesorería.'} La app reconoce cada uno y cruza la semana en esta compu; al servidor va solo el resultado.</p></div></div>
     ${cerrada ? `<div class="panel panel-pad aviso-borrador" style="margin-bottom:16px">${ICO.lock}<span>La semana del ${fF(sub.desde)} al ${fF(sub.hasta)} <b>ya está cerrada</b>: lo conciliado ya está en el archivo de tesorería. Elegí otras fechas.</span></div>` : ''}
     <div class="panel panel-pad" style="margin-bottom:16px">
@@ -683,7 +694,8 @@ async function vExtractos(el) {
     </div>
     ${sub.archivos.length ? `<div class="panel" style="margin-bottom:16px"><div class="panel-titulo"><h2>Archivos</h2><span class="ayuda">${sub.archivos.length} archivos</span></div>
       <div class="tabla-wrap"><table><thead><tr><th>Archivo</th><th>Qué es</th><th>Cuenta</th><th>Estado</th><th></th></tr></thead><tbody>${filas}</tbody></table></div>
-      <div class="panel-pad small muted" style="border-top:1px solid var(--line)">${libro ? `Archivo de tesorería: el de la app${movsPendientes().length ? ` (con ${ent(movsPendientes().length)} movimientos cargados)` : ''}. ` : !tiene('archivo') ? '<b class="txt-neg">Falta el archivo de tesorería.</b> ' : ''}${faltanCtas.length ? `Sin extracto: ${esc(faltanCtas.map(c => c.nombre).join(', '))}. ` : 'Están todas las cuentas. '}${!tiene('recibos') ? 'Sin recibos emitidos. ' : ''}${!tiene('pagos') ? 'Sin órdenes de pago. ' : ''}${!tiene('cartera') ? 'Sin cheques en cartera.' : ''}</div></div>
+      <div class="panel-pad small" style="border-top:1px solid var(--line)">${faltan.length ? `<div class="falta-lista">${ICO.alert}<span><b>Falta:</b> ${faltan.map(esc).join(' · ')}</span></div>` : `<div class="falta-ok">${ICO.check}<span>Está todo: los extractos de todas las cuentas y las bajadas del sistema.</span></div>`}
+        ${libro ? `<div class="muted" style="margin-top:6px">Archivo de tesorería: el de la app${movsPendientes().length ? `, con ${ent(movsPendientes().length)} movimientos cargados` : ''}.</div>` : ''}</div></div>
       <div class="acciones" style="justify-content:flex-end"><button class="btn btn-acento btn-grande" id="b-conciliar" ${(libro || tiene('archivo')) && !cerrada && sub.archivos.some(a => a.tipo === 'banco' && a.cuenta) ? '' : 'disabled'}>${ICO.swap}Conciliar la semana</button></div>` : ''}
     <div id="res-conc"></div>`;
   $('#s-desde').onchange = (e) => { sub.desde = e.target.value; vExtractos(el); };
@@ -697,7 +709,11 @@ async function vExtractos(el) {
   inp.onchange = () => agregarArchivos(inp.files, el);
   $$('[data-quitar]', el).forEach(b => b.onclick = () => { sub.archivos.splice(Number(b.dataset.quitar), 1); vExtractos(el); });
   $$('[data-cta]', el).forEach(s => s.onchange = () => { sub.archivos[Number(s.dataset.cta)].cuenta = s.value || null; vExtractos(el); });
-  const bc = $('#b-conciliar'); if (bc) bc.onclick = () => conciliar(el, bc);
+  const bc = $('#b-conciliar'); if (bc) bc.onclick = async () => {
+    const f = faltantes(sub, libro);
+    if (f.length && !(await confirmar(`Falta: ${f.join(', ')}.\n\nSin eso, lo de esas cuentas o bajadas queda sin cruzar.`, { boton: 'Conciliar igual' }))) return;
+    conciliar(el, bc);
+  };
 }
 async function agregarArchivos(lista, el) {
   const sub = S.subida;
