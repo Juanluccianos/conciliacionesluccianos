@@ -1428,15 +1428,15 @@ function vBuscar(el) {
 function vMiCuenta(el) {
   const u = S.user || {};
   el.innerHTML = `<div class="encabezado"><div><h1>Mi cuenta</h1><p>${u.nombre && !String(u.nombre).includes('@') ? esc(u.nombre) + ' · ' : ''}${esc(u.email || '')} · ${esc(nombreRol())}</p></div></div>
-    <div class="panel panel-pad" style="max-width:560px;margin-bottom:16px"><h2 style="margin-bottom:8px">Instalar en el celular</h2><div data-instalar></div></div>
-    <div class="panel panel-pad" style="max-width:560px"><h2 style="margin-bottom:12px">Usuario y contraseña</h2>
+    <div class="grilla-tarjetas"><div class="panel panel-pad"><h2 style="margin-bottom:8px">Instalar en el celular</h2><div data-instalar></div></div>
+    <div class="panel panel-pad"><h2 style="margin-bottom:12px">Usuario y contraseña</h2>
       <p class="muted">Usás el mismo usuario en todas las herramientas de Lucciano's. La contraseña y los permisos se manejan desde el portal.</p>
       <a class="btn btn-negro" href="${PORTAL}" style="text-decoration:none">Ir al portal</a></div>
-    ${puedeConciliar() && S.sem && S.sem.semana.id > 0 ? `<div class="panel panel-pad" style="max-width:560px;margin-top:16px"><h2 style="margin-bottom:8px">Semana del ${fF(S.sem.semana.desde)} al ${fF(S.sem.semana.hasta)}</h2>
+    ${puedeConciliar() && S.sem && S.sem.semana.id > 0 ? `<div class="panel panel-pad"><h2 style="margin-bottom:8px">Semana del ${fF(S.sem.semana.desde)} al ${fF(S.sem.semana.hasta)}</h2>
       ${S.sem.semana.libro_version ? `<p class="muted">Está cerrada y ya pasó al archivo de tesorería. Para corregir algo, cargá el movimiento en “Movimientos”.</p>`
         : LB.info && LB.info.version && S.sem.semana.estado !== 'cerrada' ? `<p class="muted">Cuando esté todo revisado, cerrala desde “Archivo de tesorería”: así lo conciliado pasa al archivo.</p><div class="acciones"><a class="btn" href="#/archivo">${ICO.lock}Ir a cerrar la semana</a>${esAdmin() ? `<button class="btn btn-rojo" id="b-borrar">${ICO.trash}Borrar la semana</button>` : ''}</div>`
         : `<p class="muted">${S.sem.semana.estado === 'cerrada' ? 'Está cerrada: no se pueden hacer cambios.' : 'Cuando esté todo revisado, cerrala para que no se modifique.'}</p>
-      <div class="acciones"><button class="btn" id="b-estado">${S.sem.semana.estado === 'cerrada' ? ICO.unlock + 'Reabrir la semana' : ICO.lock + 'Cerrar la semana'}</button>${esAdmin() ? `<button class="btn btn-rojo" id="b-borrar">${ICO.trash}Borrar la semana</button>` : ''}</div>`}</div>` : ''}`;
+      <div class="acciones"><button class="btn" id="b-estado">${S.sem.semana.estado === 'cerrada' ? ICO.unlock + 'Reabrir la semana' : ICO.lock + 'Cerrar la semana'}</button>${esAdmin() ? `<button class="btn btn-rojo" id="b-borrar">${ICO.trash}Borrar la semana</button>` : ''}</div>`}</div>` : ''}</div>`;
   $$('[data-instalar]', el).forEach(x => pintarInstalar(x));
   const be = $('#b-estado'); if (be) be.onclick = async () => {
     const nuevo = S.sem.semana.estado === 'cerrada' ? 'abierta' : 'cerrada';
