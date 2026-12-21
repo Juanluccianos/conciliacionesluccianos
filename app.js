@@ -1,0 +1,1258 @@
+/* =============================================================================
+ *  Conciliaciones bancarias — Lucciano's (frontend)
+ *  Vanilla JS, sin build. La lectura de extractos y el cruce los hace motor.js en el navegador;
+ *  el Worker conciliaciones-api guarda el resultado de cada semana y las decisiones de las personas.
+ *  Rutas por hash: #/inicio, #/extractos, #/revisar, #/cuentas, #/cuenta/ID, #/cheques, #/cobranzas,
+ *                  #/copiar, #/cashflow, #/reglas, #/buscar, #/micuenta
+ *  Misma base visual y de código que Monitoreo BPM / POES y Asientos (marco común de Herramientas).
+ * ============================================================================= */
+'use strict';
+
+/* Entrada desde Herramientas: si en este navegador quedó la sesión de OTRA persona,
+   se descarta y el portal consigue la de quien está usando la compu. */
+(function controlarCuenta() {
+  const m = location.hash.match(/^#portal(?:!(\d+))?(?:=.*)?$/);
+  if (!m) return;
+  try {
+    const uid = m[1];
+    const token = localStorage.getItem('conc_token') || '';
+    const dueno = localStorage.getItem('herr_uid');
+    if (token && uid && dueno !== uid) { localStorage.removeItem('conc_token'); localStorage.removeItem('herr_uid'); }
+    if (uid) history.replaceState(null, '', location.pathname + location.search + location.hash.replace('!' + uid, ''));
+  } catch (e) { /* sin storage */ }
+})();
+try { if (localStorage.getItem('herr_portal') === '0') document.head.insertAdjacentHTML('beforeend', '<style>[aria-label="Volver al portal"]{display:none!important}</style>'); } catch (e) { /* sin storage */ }
+
+// ---------------------------------------------------------------------------
+//  Estado y utilidades
+// ---------------------------------------------------------------------------
+const API = (() => {
+  try {
+    const q = new URLSearchParams(location.search).get('api');
+    if (q) localStorage.setItem('conc_api', q);
+    return (localStorage.getItem('conc_api') || window.CONC_API).replace(/\/$/, '');
+  } catch { return String(window.CONC_API).replace(/\/$/, ''); }
+})();
+const PORTAL = 'https://herramientas.luccianos.com.ar';
+const ACCESO_API = 'https://acceso-api.lucciano-viaticos.workers.dev';
+const ACCESO_APP = 'conciliaciones';
+
+const S = { token: null, user: null, rol: null, instalar: null, semId: null, sem: null, tablero: null, cta: 'galicia', tab: {}, filtro: {}, q: '', subida: null, marco: null };
+try { S.token = localStorage.getItem('conc_token'); S.semId = Number(localStorage.getItem('conc_sem') || 0) || null; } catch { /* sin storage */ }
+
+const $ = (sel, root = document) => root.querySelector(sel);
+const $$ = (sel, root = document) => [...root.querySelectorAll(sel)];
+const esc = (v) => String(v ?? '').replace(/[&<>"']/g, c => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c]));
+const esAdmin = () => S.rol === 'admin';
+const puedeConciliar = () => S.rol === 'admin' || S.rol === 'carga';
+const esRecibos = () => S.rol === 'recibos';
+const nf = new Intl.NumberFormat('es-AR', { minimumFractionDigits: 2, maximumFractionDigits: 2 });
+const m$ = (v, mon = 'ARS') => (Number(v) < 0 ? '−' : '') + (mon === 'USD' ? 'US$ ' : '$ ') + nf.format(Math.abs(Number(v) || 0));
+const m0 = (v, mon = 'ARS') => (Number(v) < 0 ? '−' : '') + (mon === 'USD' ? 'US$ ' : '$ ') + new Intl.NumberFormat('es-AR', { maximumFractionDigits: 0 }).format(Math.abs(Math.round(Number(v) || 0)));
+const mM = (v) => (v < 0 ? '−' : '') + new Intl.NumberFormat('es-AR', { minimumFractionDigits: 1, maximumFractionDigits: 1 }).format(Math.abs(v || 0) / 1e6);
+const ent = (n) => new Intl.NumberFormat('es-AR').format(n || 0);
+const fF = (d) => { if (!d) return '—'; const p = String(d).slice(0, 10).split('-'); return p.length === 3 ? `${p[2]}/${p[1]}/${p[0]}` : d; };
+const fC = (d) => { if (!d) return '—'; const p = String(d).slice(0, 10).split('-'); return p.length === 3 ? `${p[2]}/${p[1]}` : d; };
+const fFH = (s) => { if (!s) return '—'; const d = new Date(String(s).replace(' ', 'T') + (/Z$/.test(s) ? '' : 'Z')); return isNaN(d) ? s : d.toLocaleString('es-AR', { day: '2-digit', month: '2-digit', hour: '2-digit', minute: '2-digit' }); };
+const cent = (n) => Math.round((Number(n) || 0) * 100);
+const r2 = (n) => cent(n) / 100;
+const hoyISO = () => { const d = new Date(Date.now() - 3 * 3600e3); return d.toISOString().slice(0, 10); };
+const nAr = (v) => (v === null || v === undefined || v === '' || !Number(v)) ? '' : String(r2(v)).replace('.', ',');
+const normal = (s) => String(s || '').toLowerCase().normalize('NFD').replace(/[\u0300-\u036f]/g, '');
+
+function toast(msg, error = false) {
+  const t = $('#toast');
+  t.textContent = msg;
+  t.className = 'ver' + (error ? ' error' : '');
+  clearTimeout(toast._t);
+  toast._t = setTimeout(() => { t.className = ''; }, error ? 6000 : 3000);
+}
+
+/* Redibujo suave: cuando llegan datos nuevos de fondo, la pantalla se actualiza sin saltos (sin animaciones,
+   en el mismo lugar del scroll). Si la persona está escribiendo o tiene una ventana abierta, espera a que termine. */
+let redibujoPendiente = null;
+function ocupadoParaRedibujar() {
+  const a = document.activeElement;
+  if (a && a.matches && a.matches('input, textarea, select, [contenteditable="true"]')) return true;
+  return [...document.querySelectorAll('dialog[open], .modal-bg:not(.hidden), .modal.abierto, .hoja.abierta, .overlay.abierto, [aria-modal="true"]')]
+    .some(e => !e.closest('[hidden]') && e.getClientRects().length > 0);
+}
+function redibujoSuave(dibujar) {
+  clearTimeout(redibujoPendiente);
+  if (ocupadoParaRedibujar()) { redibujoPendiente = setTimeout(() => redibujoSuave(dibujar), 2500); return; }
+  if (!document.getElementById('estilo-redibujo')) document.head.insertAdjacentHTML('beforeend', '<style id="estilo-redibujo">.redibujo-suave *, .redibujo-suave *::before, .redibujo-suave *::after { animation: none !important; transition: none !important; }</style>');
+  const y = window.scrollY, raiz = document.documentElement;
+  const scrolls = [...document.querySelectorAll('main, .main, .contenido, .tabla-wrap')].map(e => [e, e.scrollTop]);
+  raiz.classList.add('redibujo-suave');
+  Promise.resolve().then(dibujar).catch(() => null).then(() => new Promise(r => setTimeout(r, 60))).then(() => {
+    window.scrollTo(0, y);
+    scrolls.forEach(([e, t]) => { if (e.isConnected) e.scrollTop = t; });
+    requestAnimationFrame(() => requestAnimationFrame(() => raiz.classList.remove('redibujo-suave')));
+  });
+}
+
+/* ---- Pantallas rápidas: todas las pantallas abren al instante con lo último guardado (por persona) y se
+   actualizan de fondo. Después de cualquier cambio se borra lo guardado. ---- */
+const RAPIDAS = /^\/api\/(yo|personas|tablero|semana\/\d+)$/;
+const RAPIDA_FRESCA_MS = 15000;
+const rapidaEnCurso = new Set();
+let rapidaRedibujo = null;
+function rapidaClave(path) { let u = ''; try { u = localStorage.getItem('herr_uid') || ''; } catch (e) { /* sin storage */ } return 'rapida:' + u + '.' + String(S.token || '').slice(-6) + ':' + path; }
+function rapidaGuardar(k, d) {
+  try { localStorage.setItem(k, JSON.stringify({ at: Date.now(), data: d })); }
+  catch (e) { // sin lugar: se borran las semanas guardadas que no son esta y se reintenta
+    try { Object.keys(localStorage).filter(x => x.startsWith(rapidaClave('/api/semana/')) && x !== k).forEach(x => localStorage.removeItem(x)); localStorage.setItem(k, JSON.stringify({ at: Date.now(), data: d })); } catch (e2) { /* se ignora */ }
+  }
+}
+function rapidaBorrar() { try { const pre = rapidaClave(''); Object.keys(localStorage).filter(k => k.startsWith(pre) && !k.includes('/api/semana/')).forEach(k => localStorage.removeItem(k)); } catch (e) { /* sin storage */ } }
+async function api(path, opts = {}) {
+  const metodo = String(opts.method || 'GET').toUpperCase();
+  if (metodo !== 'GET') { const r = await apiRed(path, opts); rapidaBorrar(); return r; }
+  if (opts.red || !RAPIDAS.test(path)) return apiRed(path, opts);
+  const k = rapidaClave(path);
+  let c = null;
+  try { c = JSON.parse(localStorage.getItem(k) || 'null'); } catch (e) { c = null; }
+  if (c && Date.now() - c.at < RAPIDA_FRESCA_MS) return c.data;
+  if (!c) { const d = await apiRed(path, opts); rapidaGuardar(k, d); return d; }
+  if (!rapidaEnCurso.has(k)) {
+    rapidaEnCurso.add(k);
+    const hash = location.hash;
+    apiRed(path, opts).then(d => {
+      const cambio = JSON.stringify(d) !== JSON.stringify(c.data);
+      rapidaGuardar(k, d);
+      if (cambio && opts.alCambiar) opts.alCambiar(d);
+      if (cambio && location.hash === hash) { clearTimeout(rapidaRedibujo); rapidaRedibujo = setTimeout(() => redibujoSuave(() => { if (typeof router === 'function') return router(); }), 150); }
+    }).catch(() => { /* sin conexión: queda lo guardado */ }).finally(() => rapidaEnCurso.delete(k));
+  }
+  return c.data;
+}
+async function apiRed(path, { method = 'GET', body } = {}) {
+  let res;
+  for (let intento = 0; ; intento++) {
+    try {
+      res = await fetch(API + path, {
+        method,
+        headers: { ...(body ? { 'Content-Type': 'application/json' } : {}), ...(S.token ? { Authorization: 'Bearer ' + S.token } : {}) },
+        body: body ? JSON.stringify(body) : undefined,
+      });
+      if (method === 'GET' && [502, 503, 504].includes(res.status) && intento < 2) throw new TypeError('HTTP ' + res.status);
+      break;
+    } catch (e) {
+      if (!(e instanceof TypeError)) throw e;
+      if (method !== 'GET' || intento >= 2) throw new Error(method === 'GET' ? 'No hay conexión con el servidor. Probá de nuevo en unos segundos.' : 'Se cortó la conexión y no sé si se guardó. Probá de nuevo: si ya se había guardado, no se duplica.');
+      await new Promise(r => setTimeout(r, 700 * (intento + 1)));
+    }
+  }
+  if (res.status === 401 && S.token) { salir(); throw new Error('La sesión se cerró. Volvé a entrar desde el portal.'); }
+  const data = await res.json().catch(() => ({}));
+  if (!res.ok) throw new Error(data.error || 'HTTP ' + res.status);
+  return data;
+}
+
+// ---------------------------------------------------------------------------
+//  Personas: nombre y apellido (como está en el portal) en vez del mail
+// ---------------------------------------------------------------------------
+const PERSONAS_K = 'personas_v1:' + location.host;
+let PERSONAS = (() => { try { return JSON.parse(localStorage.getItem(PERSONAS_K) || '{}') || {}; } catch (e) { return {}; } })();
+function persona(x) {
+  const s = String(x ?? '').trim();
+  if (!s) return '';
+  if (!s.includes('@')) return s === 'sistema' ? 'Sistema' : s;
+  const e = s.toLowerCase();
+  if (PERSONAS[e]) return PERSONAS[e];
+  if (S.user && String(S.user.email || '').toLowerCase() === e && S.user.nombre && !String(S.user.nombre).includes('@')) return S.user.nombre;
+  return e.split('@')[0];
+}
+function cargarPersonas(alCambiar) {
+  return apiRed('/api/personas').then(r => {
+    const nuevo = (r && r.personas) || {};
+    const cambio = JSON.stringify(nuevo) !== JSON.stringify(PERSONAS);
+    PERSONAS = nuevo;
+    try { localStorage.setItem(PERSONAS_K, JSON.stringify(nuevo)); } catch (e) { /* sin lugar */ }
+    if (cambio && alCambiar) alCambiar();
+  }).catch(() => null);
+}
+
+function modal(html, { ancho = false, alMontar, foco = true } = {}) {
+  const m = $('#modal');
+  $('.modal-box', m).classList.toggle('ancho', ancho);
+  $('.modal-cuerpo', m).innerHTML = html;
+  m.hidden = false;
+  document.body.classList.add('con-modal');
+  const cerrar = () => { m.hidden = true; $('.modal-cuerpo', m).innerHTML = ''; document.body.classList.remove('con-modal'); };
+  $('.modal-cerrar', m).onclick = cerrar;
+  let empezoAfuera = false;
+  m.onmousedown = (e) => { empezoAfuera = e.target === m; };
+  m.onclick = (e) => { if (e.target === m && empezoAfuera) cerrar(); };
+  if (alMontar) alMontar($('.modal-cuerpo', m), cerrar);
+  const primero = foco && matchMedia('(hover: hover)').matches ? $('input:not([type=checkbox]):not([disabled]), textarea:not([disabled])', m) : null;
+  if (primero) setTimeout(() => primero.focus(), 30);
+  return cerrar;
+}
+document.addEventListener('keydown', (e) => {
+  if (e.key !== 'Escape' || $('#modal').hidden) return;
+  const a = document.activeElement;
+  if (a && a.matches && a.matches('input[type=search], .campo-buscar input') && a.value) { a.value = ''; return; }
+  $('.modal-cerrar').click();
+});
+function confirmar(texto, { boton = 'Sí, seguir', peligro = false } = {}) {
+  return new Promise((resolve) => {
+    let hecho = false;
+    modal(`<h2 style="margin-bottom:6px">¿Confirmás?</h2><p class="muted" style="white-space:pre-line;margin:0 0 18px">${esc(texto)}</p>
+      <div class="acciones" style="justify-content:flex-end"><button class="btn" data-no>Cancelar</button><button class="btn ${peligro ? 'btn-rojo' : 'btn-acento'}" data-si>${esc(boton)}</button></div>`, {
+      foco: false,
+      alMontar: (el, cerrar) => {
+        const fin = (v) => { if (hecho) return; hecho = true; cerrar(); resolve(v); };
+        $('[data-si]', el).onclick = () => fin(true);
+        $('[data-no]', el).onclick = () => fin(false);
+        const obs = new MutationObserver(() => { if ($('#modal').hidden) { obs.disconnect(); if (!hecho) { hecho = true; resolve(false); } } });
+        obs.observe($('#modal'), { attributes: true });
+      },
+    });
+  });
+}
+
+// ---------------------------------------------------------------------------
+//  Íconos (trazo 2px, mismo set que las otras herramientas)
+// ---------------------------------------------------------------------------
+const svgI = (p) => `<svg class="i" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">${p}</svg>`;
+const ICO = {
+  home: svgI('<path d="M3 10.5 12 3l9 7.5V20a1 1 0 0 1-1 1h-5v-6H9v6H4a1 1 0 0 1-1-1z"/>'),
+  upload: svgI('<path d="M12 15V3M8 7l4-4 4 4"/><path d="M4 17v2a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2v-2"/>'),
+  alert: svgI('<path d="M10.3 3.9 1.8 18a2 2 0 0 0 1.7 3h17a2 2 0 0 0 1.7-3L13.7 3.9a2 2 0 0 0-3.4 0z"/><path d="M12 9v4M12 17h.01"/>'),
+  bank: svgI('<path d="M3 10h18M5 10v8M9.5 10v8M14.5 10v8M19 10v8M3 21h18M12 3l9 5H3z"/>'),
+  cheque: svgI('<rect x="2" y="6" width="20" height="12" rx="2"/><path d="M6 14h6M15 10h3M6 10h4"/>'),
+  swap: svgI('<path d="M7 7h13l-4-4M17 17H4l4 4"/>'),
+  copy: svgI('<rect x="9" y="9" width="12" height="12" rx="2"/><path d="M5 15V5a2 2 0 0 1 2-2h10"/>'),
+  chart: svgI('<path d="M3 3v18h18"/><path d="M7 15l4-4 3 3 6-6"/>'),
+  gear: svgI('<circle cx="12" cy="12" r="3"/><path d="M19.4 15a1.65 1.65 0 0 0 .33 1.82l.06.06a2 2 0 1 1-2.83 2.83l-.06-.06a1.65 1.65 0 0 0-1.82-.33 1.65 1.65 0 0 0-1 1.51V21a2 2 0 1 1-4 0v-.09A1.65 1.65 0 0 0 9 19.4a1.65 1.65 0 0 0-1.82.33l-.06.06a2 2 0 1 1-2.83-2.83l.06-.06A1.65 1.65 0 0 0 4.68 15a1.65 1.65 0 0 0-1.51-1H3a2 2 0 1 1 0-4h.09A1.65 1.65 0 0 0 4.6 9a1.65 1.65 0 0 0-.33-1.82l-.06-.06a2 2 0 1 1 2.83-2.83l.06.06A1.65 1.65 0 0 0 9 4.68a1.65 1.65 0 0 0 1-1.51V3a2 2 0 1 1 4 0v.09a1.65 1.65 0 0 0 1 1.51 1.65 1.65 0 0 0 1.82-.33l.06-.06a2 2 0 1 1 2.83 2.83l-.06.06A1.65 1.65 0 0 0 19.4 9a1.65 1.65 0 0 0 1.51 1H21a2 2 0 1 1 0 4h-.09a1.65 1.65 0 0 0-1.51 1z"/>'),
+  search: svgI('<circle cx="11" cy="11" r="7"/><path d="m21 21-4.3-4.3"/>'),
+  refresh: svgI('<path d="M21 12a9 9 0 1 1-2.64-6.36"/><path d="M21 3v6h-6"/>'),
+  check: svgI('<path d="M20 6 9 17l-5-5"/>'),
+  arrow: svgI('<path d="M5 12h14M13 6l6 6-6 6"/>'),
+  x: svgI('<path d="M6 6l12 12M18 6 6 18"/>'),
+  plus: svgI('<path d="M12 5v14M5 12h14"/>'),
+  trash: svgI('<path d="M3 6h18M8 6V4h8v2M19 6l-1 14H6L5 6M10 11v6M14 11v6"/>'),
+  sun: svgI('<circle cx="12" cy="12" r="4"/><path d="M12 2v2M12 20v2M4.9 4.9l1.4 1.4M17.7 17.7l1.4 1.4M2 12h2M20 12h2M4.9 19.1l1.4-1.4M17.7 6.3l1.4-1.4"/>'),
+  moon: svgI('<path d="M21 12.8A9 9 0 1 1 11.2 3a7 7 0 0 0 9.8 9.8z"/>'),
+  grid: svgI('<rect x="3" y="3" width="7" height="7" rx="1.5"/><rect x="14" y="3" width="7" height="7" rx="1.5"/><rect x="3" y="14" width="7" height="7" rx="1.5"/><rect x="14" y="14" width="7" height="7" rx="1.5"/>'),
+  cal: svgI('<rect x="3" y="4" width="18" height="18" rx="2"/><path d="M16 2v4M8 2v4M3 10h18"/>'),
+  chev: svgI('<path d="m6 9 6 6 6-6"/>'),
+  link: svgI('<path d="M10 13a5 5 0 0 0 7.54.54l3-3a5 5 0 0 0-7.07-7.07l-1.72 1.71"/><path d="M14 11a5 5 0 0 0-7.54-.54l-3 3a5 5 0 0 0 7.07 7.07l1.71-1.71"/>'),
+  doc: svgI('<path d="M14 2H6a2 2 0 0 0-2 2v16a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V8z"/><path d="M14 2v6h6M8 13h8M8 17h5"/>'),
+  phone: svgI('<rect x="6" y="2" width="12" height="20" rx="2"/><path d="M11 18h2"/>'),
+  lock: svgI('<rect x="4" y="11" width="16" height="10" rx="2"/><path d="M8 11V7a4 4 0 0 1 8 0v4"/>'),
+  unlock: svgI('<rect x="4" y="11" width="16" height="10" rx="2"/><path d="M8 11V7a4 4 0 0 1 7.5-2"/>'),
+};
+const iniciales = (s) => String(s || '?').split(/\s+/).filter(w => w.length > 1).slice(0, 2).map(w => w[0]).join('').toUpperCase() || '?';
+
+// Tema claro/oscuro (lo inicializa index.html antes de pintar)
+function temaActual() { const t = document.documentElement.dataset.theme; return t || (matchMedia('(prefers-color-scheme: dark)').matches ? 'dark' : 'light'); }
+function alternarTema() {
+  const nuevo = temaActual() === 'dark' ? 'light' : 'dark';
+  document.documentElement.dataset.theme = nuevo;
+  try { localStorage.setItem('conc_tema', nuevo); } catch { /* sin storage */ }
+  const b = $('#b-tema'); if (b) b.innerHTML = nuevo === 'dark' ? ICO.sun : ICO.moon;
+}
+
+// ---- App instalable (celular) ----
+const esStandalone = () => matchMedia('(display-mode: standalone)').matches || navigator.standalone === true;
+const esIOS = () => /iphone|ipad|ipod/i.test(navigator.userAgent) || (navigator.platform === 'MacIntel' && navigator.maxTouchPoints > 1);
+window.addEventListener('beforeinstallprompt', (e) => { e.preventDefault(); S.instalar = e; $$('[data-instalar]').forEach(x => pintarInstalar(x)); });
+window.addEventListener('appinstalled', () => { S.instalar = null; toast('Listo: la app quedó en tu pantalla de inicio'); });
+if ('serviceWorker' in navigator && (location.protocol === 'https:' || location.hostname === 'localhost')) {
+  window.addEventListener('load', () => navigator.serviceWorker.register('sw.js').catch(() => null));
+}
+function pintarInstalar(el) {
+  if (esStandalone()) { el.innerHTML = `<p class="con-ico">${ICO.check}Ya la estás usando como app instalada.</p>`; return; }
+  if (S.instalar) {
+    el.innerHTML = `<p class="muted">Queda con el logo de Lucciano's en tu pantalla de inicio y abre directo, sin el navegador.</p><button class="btn btn-acento" data-btn-instalar>${ICO.phone}Instalar la app</button>`;
+    $('[data-btn-instalar]', el).onclick = async () => { const p = S.instalar; S.instalar = null; p.prompt(); await p.userChoice.catch(() => null); pintarInstalar(el); };
+    return;
+  }
+  el.innerHTML = esIOS()
+    ? `<p class="muted">En el iPhone, abrí la app en <b>Safari</b>, tocá el botón <b>Compartir</b> y elegí <b>“Agregar a inicio”</b>.</p>`
+    : `<p class="muted">Abrí la app en <b>Chrome</b> desde el celular, tocá el menú <b>⋮</b> y elegí <b>“Instalar app”</b> o <b>“Agregar a la pantalla principal”</b>.</p>`;
+}
+
+// ---------------------------------------------------------------------------
+//  Sesión (login único del portal)
+// ---------------------------------------------------------------------------
+function guardarToken(t) { S.token = t; try { t ? localStorage.setItem('conc_token', t) : localStorage.removeItem('conc_token'); } catch { /* sin storage */ } }
+function salir() { guardarToken(null); S.user = null; vistaLogin(); }
+async function canjearAcceso() {
+  const mPortal = location.hash.match(/^#portal(?:=(.+))?$/);
+  if (mPortal) {
+    const destino = mPortal[1] ? decodeURIComponent(mPortal[1]) : '';
+    history.replaceState(null, '', location.pathname + location.search + destino);
+    if (!S.token) { location.replace(PORTAL + '/#ir=' + ACCESO_APP); return 'redirigiendo'; }
+    return;
+  }
+  const m = location.hash.match(/^#acceso=([\w-]+)$/);
+  if (!m) return;
+  history.replaceState(null, '', location.pathname + location.search);
+  try {
+    const res = await fetch(ACCESO_API + '/canjear', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ codigo: m[1], app: ACCESO_APP }) });
+    const r = await res.json().catch(() => ({}));
+    if (!res.ok) throw new Error(r.error || 'No se pudo ingresar.');
+    guardarToken(r.token);
+    try { localStorage.setItem('herr_uid', String(r.usuario?.id || '')); localStorage.setItem('herr_portal', r.ve_portal === false ? '0' : '1'); } catch (e2) { /* sin storage */ }
+  } catch (e) {
+    setTimeout(() => toast(e.message.includes('fetch') ? 'No se pudo conectar para ingresar. Volvé a entrar desde el portal.' : e.message, true), 400);
+  }
+}
+function vistaLogin() {
+  $('#app').innerHTML = `<div class="login">
+    <div class="login-arte"><img src="logo-negro.png" alt="Lucciano's"><p class="login-sub">Conciliaciones bancarias</p>
+      <div class="login-txt"><h2>La conciliación semanal de los bancos, en minutos.</h2><p>Se suben los extractos tal como salen del banco y la app los cruza con el archivo de tesorería. Solo queda revisar lo que no cierra.</p></div>
+      <div class="pasos"><span>${ICO.upload}Se suben</span><span>${ICO.swap}Se cruzan</span><span>${ICO.check}Se confirman</span></div></div>
+    <div class="login-form"><div class="caja">
+      <h1>Ingresar</h1>
+      <p>Entrá desde el portal de Herramientas, con tu usuario de Lucciano's.</p>
+      <a class="btn btn-acento btn-grande" href="${PORTAL}/#ir=${ACCESO_APP}" style="text-decoration:none;justify-content:center">Ir al portal ${ICO.arrow}</a>
+    </div></div></div>`;
+}
+
+// ---------------------------------------------------------------------------
+//  Semana elegida: datos + decisiones (lo que la persona confirmó o completó)
+// ---------------------------------------------------------------------------
+const CUENTAS = window.Motor.CUENTAS;
+const nombreCta = (id) => (CUENTAS.find(c => c.id === id) || {}).nombre || id;
+const monedaCta = (id) => (CUENTAS.find(c => c.id === id) || {}).moneda || 'ARS';
+const G = () => (S.sem && S.sem.partes && S.sem.partes.general) || null;
+const ctaDatos = (id) => (S.sem && S.sem.partes && S.sem.partes['cta:' + id]) || null;
+const dec = (item) => (S.sem && S.sem.decisiones && S.sem.decisiones[item]) || null;
+const etiquetaSemana = (s) => `${fC(s.desde)} al ${fC(s.hasta)}`;
+
+async function cargarTablero() {
+  const t = await api('/api/tablero', { alCambiar: (d) => { S.tablero = d; } });
+  S.tablero = t;
+  if (!S.semId || !t.semanas.some(s => s.id === S.semId)) S.semId = t.semanas[0]?.id || null;
+  return t;
+}
+async function cargarSemana(id = S.semId) {
+  if (!id) { S.sem = null; return null; }
+  if (S.sem && S.sem.semana && S.sem.semana.id === id && S.sem._local) return S.sem;
+  const d = await api('/api/semana/' + id, { alCambiar: (n) => { if (S.semId === id) S.sem = n; } });
+  if (S.semId === id) S.sem = d;
+  return d;
+}
+function elegirSemana(id) {
+  S.semId = id; S.sem = null;
+  try { localStorage.setItem('conc_sem', String(id)); } catch { /* sin storage */ }
+  router();
+}
+
+// Guardar una decisión: se ve al instante y se guarda por detrás
+async function decidir(item, datos, msg) {
+  if (!S.sem) return;
+  const antes = S.sem.decisiones[item];
+  if (datos === null) delete S.sem.decisiones[item];
+  else S.sem.decisiones[item] = { datos, por: S.user.email, at: new Date().toISOString() };
+  guardarSemanaLocal();
+  if (msg) toast(msg);
+  redibujar();
+  try { await api(`/api/semana/${S.sem.semana.id}/decision`, { method: 'POST', body: { item, datos } }); }
+  catch (e) {
+    if (antes) S.sem.decisiones[item] = antes; else delete S.sem.decisiones[item];
+    guardarSemanaLocal(); redibujar();
+    toast('No se guardó: ' + e.message, true);
+  }
+}
+function guardarSemanaLocal() { if (S.sem && S.sem.semana) rapidaGuardar(rapidaClave('/api/semana/' + S.sem.semana.id), S.sem); }
+function redibujar() { const r = RUTAS.find(x => x.re.test(location.hash)); if (r) { const m = location.hash.match(r.re) || []; Promise.resolve(r.v($('#vista'), ...m.slice(1))).then(pintarContadores); } }
+
+// ---------------------------------------------------------------------------
+//  Cálculos sobre la semana (con las decisiones aplicadas)
+// ---------------------------------------------------------------------------
+const TIPO_TXT = { suma: 'Suma de movimientos', comex: 'Comercio exterior', cuota: 'Cuota de préstamo', sin_renglon: 'Sin renglón', sin_banco: 'Sin movimiento', cheque: 'Cheque' };
+function itemsRevisar(id) { const c = ctaDatos(id); return c ? c.revisar || [] : []; }
+const resuelto = (it) => !!dec(it.id);
+function pendientesDe(id) { return itemsRevisar(id).filter(it => !resuelto(it)); }
+function todosRevisar() { return CUENTAS.flatMap(c => itemsRevisar(c.id).map(it => ({ ...it, cta: c.id }))); }
+function movsPend(it) { return Math.max(1, it.banco.length || it.archivo.length); }
+function ajustesCuenta(id) {
+  // lo que las decisiones suman al archivo: renglones nuevos, aperturas de comex y cuotas corregidas
+  const nuevos = [], terminos = [], cambios = [];
+  for (const it of itemsRevisar(id)) {
+    const d = dec(it.id); if (!d || !d.datos) continue;
+    const x = d.datos;
+    if (x.accion === 'renglon') nuevos.push({ f: it.banco[0].f, tipo: x.tipo || '', det: x.det, imp: it.banco[0].i, nota: x.nota || '' });
+    if (x.accion === 'abrir' && Array.isArray(x.partes)) for (const p of x.partes) terminos.push({ cat: p.cat, imp: p.imp, mes: (it.banco[0] || {}).f?.slice(0, 7) });
+    if (it.tipo === 'cuota' && x.accion === 'ok') cambios.push({ r: it.archivo[0].r, f: it.archivo[0].f, det: it.archivo[0].det, antes: it.archivo[0].i, ahora: it.banco[0].i });
+  }
+  return { nuevos, terminos, cambios };
+}
+function controlSaldo(id) {
+  const c = ctaDatos(id); if (!c || c.sinExtracto) return null;
+  const k = c.control || {};
+  const pend = k.chequesPend || 0;
+  const esperado = r2((k.saldoFin || 0) - pend);
+  if (k.modo === 'cerrado') return { archivo: k.marcador?.saldo, esperado, dif: r2((k.marcador?.saldo || 0) - esperado), pend, banco: k.saldoFin, modo: 'cerrado' };
+  const aj = ajustesCuenta(id);
+  const extra = aj.nuevos.reduce((a, x) => a + x.imp, 0) + aj.terminos.reduce((a, x) => a + x.imp, 0) + aj.cambios.reduce((a, x) => a + (x.ahora - x.antes), 0);
+  let base = null, inicial = null, origen = '';
+  if (k.marcador && k.marcador.f === k.marcadorEsperado) { base = k.marcador.saldo; inicial = r2(base - (k.saldoIni || 0)); origen = `“Saldo ok” del ${fC(k.marcador.f)} + la semana`; }
+  else if (k.baseBloque !== null && k.baseBloque !== undefined) { base = k.baseBloque; inicial = r2(k.saldoBancoBloque - (k.saldoIni || 0)); origen = 'Saldo banco del pie − cheques + la semana'; }
+  else if (k.marcador && !c.movs && !k.nFilasSemana && (!k.ultMov || k.ultMov <= k.marcador.f)) { base = k.marcador.saldo; inicial = r2(base - (k.saldoIni || 0)); origen = `“Saldo ok” del ${fC(k.marcador.f)} (sin movimientos)`; }
+  if (base === null) return { archivo: null, esperado, dif: null, pend, banco: k.saldoFin, modo: 'sinmarcador', falta: k.marcadorEsperado };
+  const archivo = r2(base + k.filasSemana + k.grupos + extra);
+  return { archivo, esperado, dif: r2(archivo - esperado), pend, banco: k.saldoFin, modo: 'abierto', inicial, origen };
+}
+function estadoCta(id) {
+  const c = ctaDatos(id);
+  if (!c) return 'falta';
+  if (c.sinExtracto) return c.filasSemana ? 'falta' : 'sinext';
+  if (pendientesDe(id).length) return 'revisar';
+  const k = controlSaldo(id);
+  if (k && k.dif !== null && Math.abs(k.dif) >= 0.01) return 'dif';
+  if (!c.movs) return 'sinmov';
+  return 'ok';
+}
+const BADGE = { ok: '<span class="badge b-ok">Conciliada</span>', revisar: '<span class="badge b-warn">Para revisar</span>', dif: '<span class="badge b-error_shares">Diferencia de saldo</span>', falta: '<span class="badge b-aviso">Falta el extracto</span>', sinmov: '<span class="badge b-ok">Sin movimientos</span>', sinext: '<span class="badge b-aviso">Sin extracto ni movimientos</span>' };
+const totRevisar = () => CUENTAS.reduce((a, c) => a + pendientesDe(c.id).reduce((b, it) => b + movsPend(it), 0), 0);
+const sinRecibo = () => (G()?.cobranzas || []).filter(x => !x.recibo && !dec('rec:' + x.id));
+
+// ---------------------------------------------------------------------------
+//  Marco (barra lateral + barra superior + menú inferior) y router
+// ---------------------------------------------------------------------------
+const RUTAS = [
+  { re: /^#\/inicio$/, v: vInicio, nav: 'inicio', miga: 'Trabajo / <b>Inicio</b>' },
+  { re: /^#\/extractos$/, v: vExtractos, nav: 'extractos', miga: 'Trabajo / <b>Extractos de la semana</b>', conciliar: true },
+  { re: /^#\/revisar$/, v: vRevisar, nav: 'revisar', miga: 'Trabajo / <b>Para revisar</b>' },
+  { re: /^#\/cuentas$/, v: vCuentas, nav: 'cuentas', miga: 'Trabajo / <b>Cuentas</b>' },
+  { re: /^#\/cuenta\/([a-z_]+)$/, v: vCuenta, nav: 'cuentas', miga: 'Trabajo / Cuentas / <b>Cuenta</b>' },
+  { re: /^#\/cheques$/, v: vCheques, nav: 'cheques', miga: 'Tesorería / <b>Cheques</b>' },
+  { re: /^#\/cobranzas$/, v: vCobranzas, nav: 'cobranzas', miga: 'Tesorería / <b>Cobranzas y pagos</b>', recibos: true },
+  { re: /^#\/copiar$/, v: vCopiar, nav: 'copiar', miga: 'Tesorería / <b>Copiar para tesorería</b>' },
+  { re: /^#\/cashflow$/, v: vCashflow, nav: 'cashflow', miga: 'Tesorería / <b>Cashflow</b>' },
+  { re: /^#\/reglas$/, v: vReglas, nav: 'reglas', miga: 'Configuración / <b>Reglas por banco</b>' },
+  { re: /^#\/buscar$/, v: vBuscar, nav: '', miga: '<b>Búsqueda</b>' },
+  { re: /^#\/micuenta$/, v: vMiCuenta, nav: '', miga: '<b>Mi cuenta</b>', recibos: true },
+];
+const rutaInicial = () => esRecibos() ? '#/cobranzas' : '#/inicio';
+const nombreRol = () => ({ admin: 'Administrador', carga: 'Conciliación', recibos: 'Recibos', consulta: 'Consulta' })[S.rol] || S.rol;
+function selectorSemana() {
+  const ss = (S.tablero && S.tablero.semanas) || [];
+  const act = ss.find(s => s.id === S.semId);
+  return `<div class="soc-sel" id="sem-sel"><button type="button" class="soc-btn" aria-haspopup="listbox" aria-expanded="false" title="Semana que se está viendo">
+      <span class="soc-ic">${ICO.cal}</span><span class="soc-nom">${act ? 'Semana ' + etiquetaSemana(act) : (S.sem ? 'Semana ' + etiquetaSemana(S.sem.semana) : 'Sin semanas')}</span><span class="soc-ch">${ICO.chev}</span></button>
+    <div class="soc-pan" role="listbox" hidden><div class="soc-g">Semanas</div>${ss.map(s => `<button type="button" class="soc-op ${s.id === S.semId ? 'sel' : ''}" role="option" aria-selected="${s.id === S.semId}" data-sem="${s.id}">
+        <span class="soc-av">${s.estado === 'cerrada' ? ICO.lock : ICO.cal}</span><span class="soc-t">Del ${fF(s.desde)} al ${fF(s.hasta)}<small>${s.estado === 'cerrada' ? 'Cerrada' : 'Abierta'} · ${esc(persona(s.actualizado_por))}</small></span><span class="soc-ok">${ICO.check}</span></button>`).join('')}
+      ${!ss.length ? '<p class="soc-nota">Todavía no hay semanas cargadas.</p>' : ''}</div></div>`;
+}
+function conectarSelector() {
+  const w = $('#sem-sel'); if (!w) return;
+  const btn = $('.soc-btn', w), pan = $('.soc-pan', w);
+  const cerrar = () => { pan.hidden = true; btn.setAttribute('aria-expanded', 'false'); document.removeEventListener('mousedown', fuera, true); document.removeEventListener('keydown', tecla, true); };
+  const fuera = (e) => { if (!w.contains(e.target)) cerrar(); };
+  const tecla = (e) => { if (e.key === 'Escape') { cerrar(); btn.focus(); } };
+  btn.onclick = () => {
+    if (!pan.hidden) return cerrar();
+    pan.hidden = false; btn.setAttribute('aria-expanded', 'true');
+    document.addEventListener('mousedown', fuera, true); document.addEventListener('keydown', tecla, true);
+  };
+  $$('.soc-op', pan).forEach(o => o.onclick = () => { cerrar(); const id = Number(o.dataset.sem); if (id !== S.semId) elegirSemana(id); });
+}
+function shell(r) {
+  const a = r.nav;
+  const it = (k, ic, t, cnt = '') => `<a href="#/${k}" class="${k === a ? 'activo' : ''}" ${k === a ? 'aria-current="page"' : ''}>${ICO[ic]}<span>${t}</span>${cnt}</a>`;
+  const menu = esRecibos()
+    ? `<div class="grp-t">Tesorería</div>${it('cobranzas', 'swap', 'Recibos por hacer', '<span class="cnt hot" data-cnt="recibos"></span>')}`
+    : `<div class="grp-t">Trabajo</div>
+        ${it('inicio', 'home', 'Inicio')}
+        ${puedeConciliar() ? it('extractos', 'upload', 'Extractos de la semana') : ''}
+        ${it('revisar', 'alert', 'Para revisar', '<span class="cnt hot" data-cnt="revisar"></span>')}
+        ${it('cuentas', 'bank', 'Cuentas')}
+        <div class="grp-t">Tesorería</div>
+        ${it('cheques', 'cheque', 'Cheques')}
+        ${it('cobranzas', 'swap', 'Cobranzas y pagos', '<span class="cnt" data-cnt="recibos"></span>')}
+        ${it('copiar', 'copy', 'Copiar para tesorería')}
+        ${it('cashflow', 'chart', 'Cashflow')}
+        <div class="grp-t">Configuración</div>
+        ${it('reglas', 'gear', 'Reglas por banco')}`;
+  return `<div class="app">
+    <aside class="side">
+      <a class="brand" href="${rutaInicial()}"><img src="logo-negro.png" alt="Lucciano's"><span>Conciliaciones bancarias</span></a>
+      <nav class="nav" aria-label="Secciones">${menu}</nav>
+      <div class="me"><a class="av" href="#/micuenta" title="Mi cuenta">${esc(iniciales(S.user.nombre))}</a>
+        <a class="who" href="#/micuenta"><b>${esc(persona(S.user.nombre || S.user.email))}</b><small>${esc(nombreRol())}</small></a>
+        <div class="ibtns"><button class="ibtn" id="b-tema" title="Claro / oscuro" aria-label="Cambiar tema">${temaActual() === 'dark' ? ICO.sun : ICO.moon}</button><a class="ibtn" href="${PORTAL}" title="Volver al portal" aria-label="Volver al portal">${ICO.grid}</a></div></div>
+    </aside>
+    <div style="min-width:0">
+      <header class="top"><img class="marca-m" src="logo-negro.png" alt="Lucciano's"><div class="crumbs">${r.miga}</div>
+        <label class="buscar">${ICO.search}<input id="buscar-global" placeholder="Buscar…" aria-label="Buscar importe, concepto o cheque (Ctrl K)" title="Buscá por importe, concepto, cheque o proveedor (Ctrl K)"></label>
+        ${S.rol === 'consulta' ? '<span class="tag">Solo consulta</span>' : ''}<span style="flex:1"></span>
+        ${selectorSemana()}<button class="ibtn" id="b-actualizar" title="Actualizar" aria-label="Actualizar">${ICO.refresh}</button></header>
+      <main id="vista"><div class="vacio"><span class="cargando"></span></div></main>
+    </div></div>
+    <nav class="mnav" aria-label="Secciones">
+      ${esRecibos() ? `<a href="#/cobranzas" class="activo">${ICO.swap}Recibos<span class="cnt hot" data-cnt="recibos"></span></a><a href="#/micuenta" class="${a === '' ? 'activo' : ''}">${ICO.home}Mi cuenta</a>` : `
+      <a href="#/inicio" class="${a === 'inicio' ? 'activo' : ''}">${ICO.home}Inicio</a>
+      ${puedeConciliar() ? `<a href="#/extractos" class="${a === 'extractos' ? 'activo' : ''}">${ICO.upload}Extractos</a>` : ''}
+      <a href="#/revisar" class="${a === 'revisar' ? 'activo' : ''}">${ICO.alert}Revisar<span class="cnt hot" data-cnt="revisar"></span></a>
+      <a href="#/cheques" class="${a === 'cheques' ? 'activo' : ''}">${ICO.cheque}Cheques</a>
+      <a href="#/cashflow" class="${a === 'cashflow' ? 'activo' : ''}">${ICO.chart}Cashflow</a>`}
+    </nav>`;
+}
+function pintarContadores() {
+  const c = { revisar: S.sem ? totRevisar() : '', recibos: S.sem ? sinRecibo().length : '' };
+  $$('[data-cnt]').forEach(x => { x.textContent = c[x.dataset.cnt] || ''; });
+}
+async function router() {
+  if (!S.token) return vistaLogin();
+  let h = location.hash;
+  let r = RUTAS.find(x => x.re.test(h));
+  if (!r || (esRecibos() && !r.recibos) || (r.conciliar && !puedeConciliar())) { h = rutaInicial(); history.replaceState(null, '', location.pathname + location.search + h); r = RUTAS.find(x => x.re.test(h)); }
+  const m = h.match(r.re) || [];
+  const clave = [S.user.id, S.rol, S.semId, (S.tablero?.semanas || []).map(s => s.id + s.estado).join(',')].join('|');
+  if (S.marco !== clave || !$('#vista')) {
+    $('#app').innerHTML = shell(r);
+    S.marco = clave;
+    conectarSelector();
+  } else {
+    $$('.side .nav a, .mnav a').forEach(a => { const on = a.getAttribute('href') === '#/' + r.nav; a.classList.toggle('activo', on); on ? a.setAttribute('aria-current', 'page') : a.removeAttribute('aria-current'); });
+    const cr = $('header.top .crumbs'); if (cr) cr.innerHTML = r.miga;
+  }
+  $('#b-actualizar').onclick = actualizar;
+  $('#b-tema').onclick = alternarTema;
+  const bg = $('#buscar-global');
+  bg.value = S.q || '';
+  bg.onkeydown = (e) => {
+    if (e.key === 'Escape' && bg.value) { e.preventDefault(); bg.value = ''; return; }
+    if (e.key !== 'Enter') return;
+    S.q = bg.value.trim();
+    if (location.hash === '#/buscar') router(); else location.hash = '#/buscar';
+  };
+  const redibujo = document.documentElement.classList.contains('redibujo-suave');
+  if (!redibujo) window.scrollTo(0, 0);
+  try {
+    if (!S.sem && S.semId) await cargarSemana();
+    await r.v($('#vista'), ...m.slice(1));
+    pintarContadores();
+  } catch (e) {
+    if (S.token && $('#vista')) {
+      $('#vista').innerHTML = `<div class="panel panel-pad"><h2>No se pudo cargar</h2><p class="muted">${esc(e.message)}</p><button class="btn btn-acento" id="b-reint">${ICO.refresh}Reintentar</button></div>`;
+      $('#b-reint').onclick = () => router();
+    }
+  }
+}
+async function actualizar() {
+  const b = $('#b-actualizar');
+  if (b) b.classList.add('girando');
+  try {
+    rapidaBorrar();
+    try { localStorage.removeItem(rapidaClave('/api/semana/' + S.semId)); } catch (e) { /* sin storage */ }
+    S.sem = null; S.marco = null;
+    await cargarTablero();
+    await router();
+    toast('Actualizado');
+  } catch (e) { toast(e.message, true); }
+  finally { const x = $('#b-actualizar'); if (x) x.classList.remove('girando'); }
+}
+async function iniciar() {
+  if (await canjearAcceso() === 'redirigiendo') return;
+  if (!S.token) return vistaLogin();
+  try {
+    const r = await api('/api/yo');
+    S.user = r.usuario; S.rol = r.rol;
+    await cargarTablero();
+  } catch (e) { if (S.token) { $('#app').innerHTML = `<div class="vacio"><span class="grande">No se pudo conectar</span>${esc(e.message)}<p><button class="btn btn-acento" onclick="location.reload()">Reintentar</button></p></div>`; } return; }
+  cargarPersonas(() => router());
+  if (!location.hash || !RUTAS.some(x => x.re.test(location.hash))) history.replaceState(null, '', location.pathname + location.search + rutaInicial());
+  await router();
+}
+window.addEventListener('hashchange', router);
+document.addEventListener('DOMContentLoaded', iniciar);
+document.addEventListener('keydown', (e) => {
+  if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === 'k') { const b = $('#buscar-global'); if (b) { e.preventDefault(); b.focus(); b.select(); } }
+});
+
+// ---------------------------------------------------------------------------
+//  Piezas comunes de las vistas
+// ---------------------------------------------------------------------------
+const kpi = (et, val, sub = '', { href = '', clase = '' } = {}) => href
+  ? `<a class="kpi ${clase}" href="${href}"><div class="et">${et}</div><div class="val">${val}</div>${sub ? `<div class="sub">${sub}</div>` : ''}</a>`
+  : `<div class="kpi ${clase}"><div class="et">${et}</div><div class="val">${val}</div>${sub ? `<div class="sub">${sub}</div>` : ''}</div>`;
+const segBtns = (opts, act, attr) => `<div class="seg">${opts.map(([k, t, n]) => `<button type="button" data-${attr}="${k}" class="${k === act ? 'on' : ''}">${t}${n !== undefined ? ` <b>${n}</b>` : ''}</button>`).join('')}</div>`;
+const celda = (t, extra = '') => `<span class="celda-txt" title="${esc(t)}" ${extra}>${esc(t)}</span>`;
+function sinSemana(el) {
+  el.innerHTML = `<div class="encabezado"><div><h1>Conciliaciones bancarias</h1><p>Todavía no hay ninguna semana cargada.</p></div></div>
+    <div class="panel"><div class="vacio"><span class="grande">Empezá por subir los extractos</span>${puedeConciliar() ? `<p><a class="btn btn-acento" href="#/extractos">${ICO.upload}Subir extractos</a></p>` : 'Cuando se cargue la primera semana va a aparecer acá.'}</div></div>`;
+}
+function saludo() { const h = new Date().getHours(); return h < 13 ? 'Buen día' : h < 20 ? 'Buenas tardes' : 'Buenas noches'; }
+
+// ---------------------------------------------------------------------------
+//  Inicio
+// ---------------------------------------------------------------------------
+function filaCta(c) {
+  const d = ctaDatos(c.id);
+  const e = estadoCta(c.id);
+  const k = controlSaldo(c.id);
+  const pend = pendientesDe(c.id).reduce((a, it) => a + movsPend(it), 0);
+  const movs = d && !d.sinExtracto ? d.movs : 0;
+  const pct = movs ? Math.floor((movs - pend) / movs * 1000) / 10 : 0;
+  return `<tr class="click" data-ir="#/cuenta/${c.id}">
+    <td class="nw"><b>${esc(c.nombre)}</b></td>
+    <td class="num">${movs ? ent(movs) : '—'}</td>
+    <td class="num">${movs ? String(pct).replace('.', ',') + ' %' : '—'}</td>
+    <td class="num">${pend || '—'}</td>
+    <td class="num">${k && k.banco !== null && k.banco !== undefined ? m$(k.banco, c.moneda) : '—'}</td>
+    <td class="num ${k && k.dif ? 'txt-neg' : ''}">${k && k.dif !== null ? m$(k.dif, c.moneda) : '—'}</td>
+    <td>${BADGE[e]}</td></tr>`;
+}
+const cabCtas = '<tr><th>Cuenta</th><th class="num">Movimientos</th><th class="num">Resueltos</th><th class="num">Para revisar</th><th class="num">Saldo del extracto</th><th class="num">Diferencia</th><th>Estado</th></tr>';
+function conectarIr(el) { $$('[data-ir]', el).forEach(tr => tr.onclick = () => { location.hash = tr.dataset.ir; }); }
+function proximos(n) {
+  const g = G(); if (!g) return [];
+  return (g.compromisos || []).filter(x => x.moneda === 'ARS' && catComp(x.det)).sort((a, b) => a.f.localeCompare(b.f)).slice(0, n);
+}
+async function vInicio(el) {
+  if (!S.sem) return sinSemana(el);
+  const s = S.sem.semana, g = G();
+  const listas = CUENTAS.filter(c => ['ok', 'sinmov', 'sinext'].includes(estadoCta(c.id))).length;
+  const faltan = CUENTAS.filter(c => estadoCta(c.id) === 'falta');
+  const difs = CUENTAS.filter(c => estadoCta(c.id) === 'dif');
+  const nRev = totRevisar(), nRec = sinRecibo().length;
+  const totMovs = CUENTAS.reduce((a, c) => a + (ctaDatos(c.id)?.movs || 0), 0);
+  const adeb = (g.cheques?.pendientes || []).filter(c => !chequeVencido(c));
+  const primer = String(S.user.nombre || '').split(' ')[0];
+  const hoyTxt = new Date().toLocaleDateString('es-AR', { weekday: 'long', day: 'numeric', month: 'long' });
+  el.innerHTML = `<div class="encabezado"><div><h1>${saludo()}${primer ? ', ' + esc(primer) : ''}</h1><p>${esc(hoyTxt.charAt(0).toUpperCase() + hoyTxt.slice(1))} · semana del ${fF(s.desde)} al ${fF(s.hasta)} · ${s.estado === 'cerrada' ? 'cerrada' : 'abierta'} · el saldo de cada cuenta tiene que ser igual al del extracto</p></div>
+      ${puedeConciliar() ? `<div class="acciones"><a class="btn btn-acento btn-grande" href="#/extractos">${ICO.upload}Subir extractos</a></div>` : ''}</div>
+    ${faltan.length ? `<a class="panel panel-pad aviso-borrador" href="#/extractos">${ICO.upload}<span><b>Falta el extracto de ${esc(faltan.map(c => c.nombre).join(', '))}.</b> Se puede subir en cualquier momento: el resto de la semana ya queda conciliado.</span>${ICO.arrow}</a>` : ''}
+    ${difs.map(c => `<a class="panel panel-pad aviso-borrador aviso-rojo" href="#/cuenta/${c.id}">${ICO.alert}<span><b>${esc(c.nombre)}: el saldo no coincide con el extracto.</b> Diferencia de ${m$(controlSaldo(c.id).dif, c.moneda)}${(() => { const k = controlSaldo(c.id); return k.inicial && Math.abs(k.dif - k.inicial) < 0.01 ? ', que ya venía de semanas anteriores' : ''; })()}.</span>${ICO.arrow}</a>`).join('')}
+    ${(g.avisos || []).length ? `<div class="panel panel-pad aviso-borrador">${ICO.alert}<span>${g.avisos.map(esc).join('<br>')}</span></div>` : ''}
+    <div class="kpis">
+      ${kpi('Cuentas conciliadas', `${listas} de ${CUENTAS.length}`, 'Saldo igual al extracto', { clase: 'pista', href: '#/cuentas' })}
+      ${kpi('Para revisar', nRev, nRev ? 'Movimientos con propuesta para confirmar' : 'Nada pendiente', { href: '#/revisar', clase: nRev ? 'alerta' : 'ok' })}
+      ${kpi('Movimientos de la semana', ent(totMovs), totMovs ? `${String(Math.floor((totMovs - nRev) / totMovs * 10000) / 100).replace('.', ',')} % resueltos solos` : '—')}
+      ${kpi('Recibos por hacer', nRec, 'Cobranzas sin recibo en el sistema', { href: '#/cobranzas' })}
+    </div>
+    <div class="panel" style="margin-bottom:16px"><div class="panel-titulo"><h2>Cuentas</h2><a class="btn btn-chico" href="#/copiar">${ICO.copy}Copiar para tesorería</a></div>
+      <div class="tabla-wrap"><table><thead>${cabCtas}</thead><tbody>${CUENTAS.map(filaCta).join('')}</tbody></table></div></div>
+    <div class="dos">
+      <div class="panel"><div class="panel-titulo"><h2>Para revisar</h2><a class="btn btn-chico" href="#/revisar">Ver todo</a></div>
+        <div class="tabla-wrap"><table class="no-tarjeta-chica"><tbody>${todosRevisar().filter(it => !resuelto(it)).slice(0, 8).map(it => `<tr class="click" data-ir="#/revisar"><td class="nw">${esc(nombreCta(it.cta))}</td><td>${celda(it.titulo)}</td><td class="num">${m$((it.banco[0] || it.archivo[0] || {}).i, monedaCta(it.cta))}</td></tr>`).join('') || '<tr><td class="muted">Nada pendiente.</td></tr>'}</tbody></table></div></div>
+      <div class="panel"><div class="panel-titulo"><h2>Próximos días</h2><a class="btn btn-chico" href="#/cashflow">Ver cashflow</a></div>
+        <div class="tabla-wrap"><table><tbody>${proximos(7).map(x => `<tr><td class="mono fecha">${fF(x.f)}</td><td>${celda(x.det)}</td><td class="num ${x.imp < 0 ? '' : 'txt-ok'}">${m$(x.imp)}</td></tr>`).join('')}
+          ${adeb.length ? `<tr class="click" data-ir="#/cheques"><td class="nw">A debitar</td><td>${celda(adeb.length + ' cheques emitidos con fecha de pago cumplida')}</td><td class="num">${m$(-adeb.reduce((a, c) => a + c.imp, 0))}</td></tr>` : ''}</tbody></table></div></div>
+    </div>`;
+  conectarIr(el);
+}
+function vCuentas(el) {
+  if (!S.sem) return sinSemana(el);
+  el.innerHTML = `<div class="encabezado"><div><h1>Cuentas</h1><p>Una cuenta queda conciliada cuando todos sus movimientos tienen su renglón y el saldo es igual al del extracto.</p></div></div>
+    <div class="panel"><div class="tabla-wrap"><table><thead>${cabCtas}</thead><tbody>${CUENTAS.map(filaCta).join('')}</tbody></table></div></div>`;
+  conectarIr(el);
+}
+
+// ---------------------------------------------------------------------------
+//  Extractos de la semana: se leen y se cruzan en el navegador
+// ---------------------------------------------------------------------------
+const TIPO_ARCH = { archivo: 'Archivo de tesorería', banco: 'Extracto', pagos: 'Órdenes de pago', recibos: 'Recibos emitidos', cartera: 'Cheques en cartera', emitidos: 'Cheques emitidos', liquidacion: 'Liquidación de comex', desconocido: 'No reconocido' };
+async function vExtractos(el) {
+  if (!S.subida) {
+    const def = window.Motor.semanaPorDefecto(hoyISO());
+    S.subida = { desde: def.desde, hasta: def.hasta, archivos: [] };
+  }
+  const sub = S.subida;
+  const filas = sub.archivos.map((a, i) => `<tr><td>${celda(a.nombre)}</td><td>${esc(TIPO_ARCH[a.tipo] || a.tipo)}</td>
+      <td>${a.tipo === 'banco' ? `<select data-cta="${i}" class="filtro-sel">${CUENTAS.map(c => `<option value="${c.id}" ${a.cuenta === c.id ? 'selected' : ''}>${esc(c.nombre)}</option>`).join('')}<option value="" ${!a.cuenta ? 'selected' : ''}>Elegir la cuenta…</option></select>` : (a.tipo === 'liquidacion' ? '<span class="muted small">Se usa en “Para revisar”</span>' : '—')}</td>
+      <td>${a.tipo === 'desconocido' ? '<span class="badge b-error_shares">No se reconoce</span>' : a.tipo === 'banco' && !a.cuenta ? '<span class="badge b-warn">Elegí la cuenta</span>' : '<span class="badge b-ok">Leído</span>'}</td>
+      <td class="num"><button class="btn btn-ghost btn-chico" data-quitar="${i}" title="Quitar" aria-label="Quitar">${ICO.x}</button></td></tr>`).join('');
+  const tiene = (t) => sub.archivos.some(a => a.tipo === t);
+  const faltanCtas = CUENTAS.filter(c => !sub.archivos.some(a => a.tipo === 'banco' && a.cuenta === c.id));
+  el.innerHTML = `<div class="encabezado"><div><h1>Extractos de la semana</h1><p>Subí todos los archivos juntos, tal como se descargan: los extractos de cada banco, el archivo de tesorería y las bajadas del sistema. La app reconoce cada uno y cruza la semana en esta compu; al servidor va solo el resultado.</p></div></div>
+    <div class="panel panel-pad" style="margin-bottom:16px">
+      <div class="fila" style="align-items:end;margin-bottom:14px">
+        <div class="campo"><label for="s-desde">Desde (viernes)</label><input type="date" id="s-desde" value="${sub.desde}"></div>
+        <div class="campo"><label for="s-hasta">Hasta (jueves)</label><input type="date" id="s-hasta" value="${sub.hasta}"></div>
+      </div>
+      <label class="drop" id="drop" tabindex="0">${ICO.upload}<span>Arrastrá los archivos acá o tocá para elegirlos</span><small class="muted">.xls, .xlsx, .csv, .pdf o .tif · extractos, archivo de tesorería, órdenes de pago, recibos, cheques en cartera y cheques emitidos</small><input type="file" id="f-arch" multiple hidden></label>
+    </div>
+    ${sub.archivos.length ? `<div class="panel" style="margin-bottom:16px"><div class="panel-titulo"><h2>Archivos</h2><span class="ayuda">${sub.archivos.length} archivos</span></div>
+      <div class="tabla-wrap"><table><thead><tr><th>Archivo</th><th>Qué es</th><th>Cuenta</th><th>Estado</th><th></th></tr></thead><tbody>${filas}</tbody></table></div>
+      <div class="panel-pad small muted" style="border-top:1px solid var(--line)">${!tiene('archivo') ? '<b class="txt-neg">Falta el archivo de tesorería.</b> ' : ''}${faltanCtas.length ? `Sin extracto: ${esc(faltanCtas.map(c => c.nombre).join(', '))}. ` : 'Están todas las cuentas. '}${!tiene('recibos') ? 'Sin recibos emitidos. ' : ''}${!tiene('pagos') ? 'Sin órdenes de pago. ' : ''}${!tiene('cartera') ? 'Sin cheques en cartera.' : ''}</div></div>
+      <div class="acciones" style="justify-content:flex-end"><button class="btn btn-acento btn-grande" id="b-conciliar" ${tiene('archivo') && sub.archivos.some(a => a.tipo === 'banco' && a.cuenta) ? '' : 'disabled'}>${ICO.swap}Conciliar la semana</button></div>` : ''}
+    <div id="res-conc"></div>`;
+  $('#s-desde').onchange = (e) => { sub.desde = e.target.value; };
+  $('#s-hasta').onchange = (e) => { sub.hasta = e.target.value; };
+  const drop = $('#drop'), inp = $('#f-arch');
+  drop.onclick = (e) => { if (e.target !== inp) inp.click(); };
+  drop.onkeydown = (e) => { if (e.key === 'Enter' || e.key === ' ') { e.preventDefault(); inp.click(); } };
+  drop.ondragover = (e) => { e.preventDefault(); drop.classList.add('sobre'); };
+  drop.ondragleave = () => drop.classList.remove('sobre');
+  drop.ondrop = (e) => { e.preventDefault(); drop.classList.remove('sobre'); agregarArchivos(e.dataTransfer.files, el); };
+  inp.onchange = () => agregarArchivos(inp.files, el);
+  $$('[data-quitar]', el).forEach(b => b.onclick = () => { sub.archivos.splice(Number(b.dataset.quitar), 1); vExtractos(el); });
+  $$('[data-cta]', el).forEach(s => s.onchange = () => { sub.archivos[Number(s.dataset.cta)].cuenta = s.value || null; vExtractos(el); });
+  const bc = $('#b-conciliar'); if (bc) bc.onclick = () => conciliar(el, bc);
+}
+async function agregarArchivos(lista, el) {
+  const sub = S.subida;
+  if (!window.XLSX) { toast('No cargó la librería de Excel. Revisá la conexión y recargá.', true); return; }
+  for (const f of [...lista]) {
+    try {
+      const a = window.Motor.leerArchivo(f.name, await f.arrayBuffer());
+      // si ya había uno de la misma cuenta o tipo único, se reemplaza
+      const igual = sub.archivos.findIndex(x => (a.tipo === 'banco' && x.tipo === 'banco' && x.cuenta && x.cuenta === a.cuenta) || (['archivo', 'pagos', 'recibos', 'cartera'].includes(a.tipo) && x.tipo === a.tipo) || x.nombre === a.nombre);
+      if (igual >= 0) sub.archivos.splice(igual, 1, a); else sub.archivos.push(a);
+    } catch (e) { sub.archivos.push({ nombre: f.name, tipo: 'desconocido' }); toast(`${f.name}: ${e.message}`, true); }
+  }
+  vExtractos(el);
+}
+async function conciliar(el, btn) {
+  const sub = S.subida;
+  if (!/^\d{4}-\d{2}-\d{2}$/.test(sub.desde) || !/^\d{4}-\d{2}-\d{2}$/.test(sub.hasta) || sub.desde > sub.hasta) { toast('Revisá las fechas de la semana.', true); return; }
+  btn.disabled = true; btn.innerHTML = '<span class="cargando"></span>Conciliando…';
+  await new Promise(r => setTimeout(r, 30));
+  let res;
+  try { res = window.Motor.conciliarSemana(sub.archivos.filter(a => a.tipo !== 'desconocido'), { desde: sub.desde, hasta: sub.hasta }); }
+  catch (e) { btn.disabled = false; btn.innerHTML = `${ICO.swap}Conciliar la semana`; toast('No se pudo conciliar: ' + e.message, true); return; }
+  // partes: lo general y cada cuenta por separado
+  const partes = { general: { desde: res.desde, hasta: res.hasta, generado: res.generado, avisos: res.avisos, archivos: res.archivos, compromisos: res.compromisos, cheques: res.cheques, cartera: res.cartera, cobranzas: res.cobranzas, pagos: res.pagos } };
+  for (const c of res.cuentas) partes['cta:' + c.id] = { ...c, copiar: res.copiar[c.id] || null };
+  const resumen = {
+    revisar_ids: res.cuentas.flatMap(c => c.revisar.map(it => it.id)),
+    recibos_ids: res.cobranzas.filter(x => !x.recibo).map(x => x.id),
+    diferencias: 0,
+    cuentas: res.cuentas.map(c => ({ id: c.id, movs: c.movs || 0, sinExtracto: !!c.sinExtracto })),
+  };
+  // se muestra al instante; se guarda por detrás
+  const previo = (S.tablero?.semanas || []).find(s => s.desde === res.desde && s.hasta === res.hasta);
+  const decPrev = previo && S.sem && S.sem.semana.id === previo.id ? S.sem.decisiones : {};
+  S.sem = { semana: { id: previo ? previo.id : -1, desde: res.desde, hasta: res.hasta, estado: previo ? previo.estado : 'abierta', resumen }, partes, decisiones: decPrev || {}, _local: true };
+  S.semId = S.sem.semana.id;
+  resumen.diferencias = CUENTAS.filter(c => { const k = controlSaldo(c.id); return k && k.dif !== null && Math.abs(k.dif) >= 0.01; }).length;
+  S.subida = null;
+  toast('Semana conciliada. Se guarda en segundo plano.');
+  location.hash = '#/inicio';
+  try {
+    const r = await api('/api/semanas', { method: 'POST', body: { desde: res.desde, hasta: res.hasta, resumen, partes } });
+    S.semId = r.id; S.sem.semana.id = r.id; delete S.sem._local;
+    try { localStorage.setItem('conc_sem', String(r.id)); } catch (e) { /* sin storage */ }
+    if (!previo) S.sem.decisiones = {};
+    else { const d = await apiRed('/api/semana/' + r.id); S.sem.decisiones = d.decisiones; }
+    guardarSemanaLocal();
+    await cargarTablero(); S.marco = null; router();
+    toast('Semana guardada');
+  } catch (e) {
+    toast('La semana no se guardó: ' + e.message + '. Volvé a conciliar para reintentar.', true);
+  }
+}
+
+// ---------------------------------------------------------------------------
+//  Para revisar
+// ---------------------------------------------------------------------------
+function tarjetaRev(it) {
+  const d = dec(it.id); const hecho = !!d;
+  const mon = monedaCta(it.cta);
+  const banco = it.banco.reduce((a, x) => a + x.i, 0), archivo = it.archivo.reduce((a, x) => a + x.i, 0);
+  let ayuda = '', acciones = '';
+  const puede = puedeConciliar() && S.sem.semana.estado !== 'cerrada';
+  switch (it.tipo) {
+    case 'suma': ayuda = 'Los importes suman exacto. Confirmá que corresponden.'; acciones = `<button class="btn btn-acento" data-ok="${esc(it.id)}">${ICO.check}Confirmar</button><button class="btn" data-renglon="${esc(it.id)}">${ICO.plus}No corresponde: cargar renglón</button>`; break;
+    case 'comex': ayuda = `El banco debitó ${m$(Math.abs(it.dif), mon)} más que el renglón. Con la liquidación, abrí la diferencia en comisiones, IVA y percepciones.`; acciones = `<button class="btn btn-acento" data-abrir="${esc(it.id)}">${ICO.doc}Abrir con la liquidación</button>`; break;
+    case 'cuota': ayuda = `El banco debitó ${m$(it.banco[0].i, mon)} y el renglón dice ${m$(it.archivo[0].i, mon)}. Al confirmar, el renglón toma el importe del banco y se anota el importe original al lado.`; acciones = `<button class="btn btn-acento" data-ok="${esc(it.id)}">${ICO.check}Confirmar</button>`; break;
+    case 'sin_renglon': ayuda = 'No hay ningún renglón del archivo con este importe. Cargá el detalle para que se sume al archivo.'; acciones = `<button class="btn btn-acento" data-renglon="${esc(it.id)}">${ICO.plus}Cargar renglón</button>`; break;
+    case 'sin_banco': ayuda = 'Este renglón del archivo no tiene movimiento en el banco en la semana. Revisá si se cargó con otro importe o si todavía no se debitó.'; acciones = `<button class="btn" data-visto="${esc(it.id)}">${ICO.check}Revisado: queda pendiente</button>`; break;
+    case 'cheque': ayuda = 'Está en el listado de cheques emitidos del banco pero no en el archivo de tesorería.'; acciones = `<button class="btn" data-visto="${esc(it.id)}">${ICO.check}Revisado</button>`; break;
+  }
+  const filasProp = [];
+  if (d && d.datos?.accion === 'abrir') d.datos.partes.forEach(p => filasProp.push(`<tr><td>Apertura</td><td>${celda(window.Motor.NOMBRE_CAT[p.cat] || p.cat)}</td><td class="num">${m$(p.imp, mon)}</td><td>${celda('Se suma al renglón del mes')}</td></tr>`));
+  if (d && d.datos?.accion === 'renglon') filasProp.push(`<tr><td>Nuevo</td><td>${celda((d.datos.tipo ? d.datos.tipo + ' · ' : '') + d.datos.det)}</td><td class="num">${m$(it.banco[0]?.i, mon)}</td><td>${celda('Renglón nuevo del archivo')}</td></tr>`);
+  const difTot = r2(banco - archivo - (d?.datos?.partes || []).reduce((a, p) => a + p.imp, 0) - (d?.datos?.accion === 'renglon' ? banco : 0));
+  return `<div class="panel ${hecho ? '' : (it.tipo === 'sin_banco' || it.tipo === 'comex' ? 'rev-falta' : 'rev-listo')}" style="margin-bottom:16px">
+    <div class="panel-titulo"><div class="rev-tit"><span class="badge ${hecho ? 'b-ok' : 'b-acc'}">${hecho ? 'Resuelto' : esc(TIPO_TXT[it.tipo] || it.tipo)}</span><h2>${esc(it.titulo)}</h2></div><span class="ayuda">${esc(nombreCta(it.cta))} · ${fF((it.banco[0] || it.archivo[0] || {}).f)}</span></div>
+    <div class="panel-pad">
+      <p class="muted" style="margin:0 0 12px">${esc(hecho ? `Resuelto por ${persona(d.por)} el ${fFH(d.at)}.` : ayuda)}${d?.datos?.nota ? ' · ' + esc(d.datos.nota) : ''}</p>
+      <div class="tabla-wrap"><table class="rev-tabla"><thead><tr><th>Lado</th><th>Concepto</th><th class="num">Importe</th><th>Fecha</th></tr></thead><tbody>
+        ${it.banco.map(x => `<tr><td>Banco</td><td>${celda(x.c, 'class="celda-txt mono"')}</td><td class="num">${m$(x.i, mon)}</td><td class="mono fecha">${fF(x.f)}</td></tr>`).join('')}
+        ${it.archivo.map(x => `<tr><td>Archivo</td><td>${celda((x.tipo ? x.tipo + ' · ' : '') + x.det)}</td><td class="num">${m$(x.i, mon)}</td><td class="mono fecha">${fF(x.f)}</td></tr>`).join('')}
+        ${filasProp.join('')}
+        ${it.banco.length && (it.archivo.length || filasProp.length) ? `<tr class="rev-tot"><td></td><td><b>Diferencia</b></td><td class="num"><b class="${Math.abs(difTot) >= 0.01 ? 'txt-neg' : 'txt-ok'}">${m$(difTot, mon)}</b></td><td></td></tr>` : ''}
+      </tbody></table></div>
+      ${puede ? `<div class="acciones" style="margin-top:14px">${hecho ? `<button class="btn" data-deshacer="${esc(it.id)}">${ICO.x}Deshacer</button>` : acciones}</div>` : ''}
+    </div></div>`;
+}
+function conectarRev(el) {
+  const it = (id) => todosRevisar().find(x => x.id === id);
+  $$('[data-ok]', el).forEach(b => b.onclick = () => decidir(b.dataset.ok, { accion: 'ok' }, 'Confirmado'));
+  $$('[data-visto]', el).forEach(b => b.onclick = () => pedirNota(it(b.dataset.visto)));
+  $$('[data-deshacer]', el).forEach(b => b.onclick = () => decidir(b.dataset.deshacer, null, 'Deshecho'));
+  $$('[data-renglon]', el).forEach(b => b.onclick = () => cargarRenglon(it(b.dataset.renglon)));
+  $$('[data-abrir]', el).forEach(b => b.onclick = () => abrirComex(it(b.dataset.abrir)));
+}
+function pedirNota(it) {
+  modal(`<h2>Revisado</h2><p class="muted">Dejá una nota para la próxima semana (opcional).</p>
+    <div class="campo"><label for="n-txt">Nota</label><input id="n-txt" maxlength="200" placeholder="Ej. se debita la semana que viene"></div>
+    <div class="acciones" style="justify-content:flex-end"><button class="btn" data-no>Cancelar</button><button class="btn btn-acento" data-si>${ICO.check}Guardar</button></div>`, {
+    alMontar: (m, cerrar) => { $('[data-no]', m).onclick = cerrar; $('[data-si]', m).onclick = () => { const nota = $('#n-txt', m).value.trim(); cerrar(); decidir(it.id, { accion: 'visto', nota }, 'Guardado'); }; },
+  });
+}
+function cargarRenglon(it) {
+  const mov = it.banco[0] || {};
+  modal(`<h2>Cargar renglón</h2><p class="muted">${esc(mov.c || '')} · ${fF(mov.f)} · <b>${m$(mov.i, monedaCta(it.cta))}</b>. Escribilo como va en el archivo de tesorería.</p>
+    <div class="fila"><div class="campo" style="max-width:120px"><label for="r-tipo">Tipo Op.</label><select id="r-tipo"><option value="">—</option><option>R</option><option>OP</option><option>-</option></select></div>
+    <div class="campo" style="flex:1"><label for="r-det">Detalle</label><input id="r-det" maxlength="160" placeholder="Ej. Depósito en efectivo - Paso"></div></div>
+    <div class="campo"><label for="r-nota">Nota (opcional)</label><input id="r-nota" maxlength="160"></div>
+    <div class="acciones" style="justify-content:flex-end"><button class="btn" data-no>Cancelar</button><button class="btn btn-acento" data-si>${ICO.check}Guardar</button></div>`, {
+    alMontar: (m, cerrar) => {
+      $('[data-no]', m).onclick = cerrar;
+      $('[data-si]', m).onclick = () => {
+        const det = $('#r-det', m).value.trim(); if (det.length < 3) { toast('Escribí el detalle del renglón.', true); return; }
+        cerrar(); decidir(it.id, { accion: 'renglon', det, tipo: $('#r-tipo', m).value, nota: $('#r-nota', m).value.trim() }, 'Renglón cargado');
+      };
+    },
+  });
+}
+function abrirComex(it) {
+  const mon = monedaCta(it.cta), dif = it.dif;
+  const CATS = [['COM_COMEX', 'Comisiones comex'], ['IVA_COMEX', 'IVA comex'], ['PERCEP_IVA_COMEX', 'Percepción IVA comex'], ['COM', 'Comisiones bancarias'], ['IVA', 'IVA'], ['PERCEP_IVA', 'Percepción IVA'], ['IMP', 'Impuesto débitos y créditos'], ['SELLOS', 'Sellos']];
+  modal(`<h2>Abrir con la liquidación</h2><p class="muted">Diferencia a abrir: <b>${m$(dif, mon)}</b>. Copiá los importes de la liquidación del banco (comisión, IVA, percepción). Tienen que sumar la diferencia.</p>
+    <div id="ab-filas">${CATS.slice(0, 3).map(([k, t]) => `<div class="fila ab-f"><div class="campo" style="flex:1"><label>${t}</label><input class="num ab-imp" data-cat="${k}" inputmode="decimal" placeholder="0,00"></div></div>`).join('')}</div>
+    <details style="margin:4px 0 12px"><summary class="small muted" style="cursor:pointer">Otros conceptos</summary>${CATS.slice(3).map(([k, t]) => `<div class="fila ab-f"><div class="campo" style="flex:1"><label>${t}</label><input class="num ab-imp" data-cat="${k}" inputmode="decimal" placeholder="0,00"></div></div>`).join('')}</details>
+    <p class="small" id="ab-tot"></p>
+    <div class="acciones" style="justify-content:flex-end"><button class="btn" data-no>Cancelar</button><button class="btn btn-acento" data-si disabled>${ICO.check}Guardar</button></div>`, {
+    alMontar: (m, cerrar) => {
+      const leer = () => $$('.ab-imp', m).map(i => ({ cat: i.dataset.cat, imp: -Math.abs(window.Motor.num(i.value)) * Math.sign(-dif || -1) })).filter(p => p.imp);
+      const pintar = () => { const s = r2(leer().reduce((a, p) => a + p.imp, 0)); const ok = cent(s) === cent(dif); $('#ab-tot', m).innerHTML = `Suma: <b>${m$(s, mon)}</b> · ${ok ? '<span class="txt-ok">cuadra con la diferencia</span>' : `<span class="txt-neg">faltan ${m$(r2(dif - s), mon)}</span>`}`; $('[data-si]', m).disabled = !ok; };
+      $$('.ab-imp', m).forEach(i => i.oninput = pintar); pintar();
+      $('[data-no]', m).onclick = cerrar;
+      $('[data-si]', m).onclick = () => { const partes = leer(); cerrar(); decidir(it.id, { accion: 'abrir', partes }, 'Apertura guardada'); };
+    },
+  });
+}
+function vRevisar(el) {
+  if (!S.sem) return sinSemana(el);
+  const todos = todosRevisar();
+  const f = S.filtro.rev || 'pend';
+  const lista = f === 'pend' ? todos.filter(it => !resuelto(it)) : todos.filter(it => resuelto(it));
+  const difs = CUENTAS.filter(c => estadoCta(c.id) === 'dif');
+  el.innerHTML = `<div class="encabezado"><div><h1>Para revisar</h1><p>Lo que la app no puede dar por resuelto sin una confirmación: sumas de varios movimientos, pagos al exterior que se abren con la liquidación, cuotas con otro importe y movimientos sin renglón. Cada uno viene con su propuesta.</p></div></div>
+    ${difs.map(c => { const k = controlSaldo(c.id); return `<a class="panel panel-pad aviso-borrador aviso-rojo" href="#/cuenta/${c.id}">${ICO.alert}<span><b>${esc(c.nombre)} · diferencia de saldo de ${m$(k.dif, c.moneda)}.</b> ${k.modo === 'cerrado' ? 'El “Saldo ok” del archivo no coincide con el extracto.' : (k.inicial && Math.abs(k.dif - k.inicial) < 0.01 ? 'Ya venía de semanas anteriores: los movimientos de esta semana cierran.' : 'Con lo conciliado, el saldo del archivo no llega al del extracto.')}</span>${ICO.arrow}</a>`; }).join('')}
+    ${segBtns([['pend', 'Pendientes', todos.filter(it => !resuelto(it)).length], ['hechos', 'Resueltos', todos.filter(resuelto).length]], f, 'frev')}
+    ${lista.length ? lista.map(tarjetaRev).join('') : `<div class="panel"><div class="vacio"><span class="grande">${f === 'pend' ? 'Nada para revisar' : 'Todavía no se resolvió nada'}</span>${f === 'pend' ? 'Todos los movimientos de la semana tienen su renglón.' : ''}</div></div>`}`;
+  $$('[data-frev]', el).forEach(b => b.onclick = () => { S.filtro.rev = b.dataset.frev; vRevisar(el); });
+  conectarRev(el);
+}
+
+// ---------------------------------------------------------------------------
+//  Detalle de cuenta
+// ---------------------------------------------------------------------------
+function vCuenta(el, id) {
+  if (!S.sem) return sinSemana(el);
+  const cfg = CUENTAS.find(c => c.id === id); if (!cfg) { location.hash = '#/cuentas'; return; }
+  const c = ctaDatos(id) || { sinExtracto: true, grupos: [], pares: [], revisar: [] };
+  const e = estadoCta(id), k = controlSaldo(id), mon = cfg.moneda;
+  const tab = S.tab.cta || 'grupos';
+  const pend = pendientesDe(id);
+  let control = '';
+  if (k) control = `<div class="kpis">
+      ${kpi(`Saldo del extracto al ${fC(S.sem.semana.hasta)}`, m$(k.banco, mon), 'Lo que dice el banco', { clase: 'pista' })}
+      ${k.pend ? kpi('Cheques sin debitar', m$(k.pend, mon), 'Emitidos que el banco todavía no debitó', { href: '#/cheques' }) : ''}
+      ${kpi('Saldo del archivo', k.archivo === null ? '—' : m$(k.archivo, mon), k.modo === 'cerrado' ? `“Saldo ok” del ${fC(S.sem.semana.hasta)}` : k.modo === 'abierto' ? k.origen : `Falta el “Saldo ok” del ${fC(k.falta)}`)}
+      ${kpi('Diferencia', k.dif === null ? '—' : m$(k.dif, mon), k.dif === null ? 'No se puede controlar el saldo' : (Math.abs(k.dif) < 0.01 ? (k.pend ? 'Extracto − cheques = archivo' : 'Saldo igual al extracto') : (k.inicial && Math.abs(k.dif - k.inicial) < 0.01 ? 'Ya venía de antes: la semana cierra' : 'Hay que encontrarla')), { clase: k.dif === null ? '' : (Math.abs(k.dif) < 0.01 ? 'ok' : 'alerta') })}
+    </div>`;
+  const tabs = [['grupos', 'Agrupados', c.grupos.length], ['pares', 'Con su renglón', c.pares.length], ['revisar', 'Para revisar', pend.length]];
+  let cuerpo;
+  if (c.sinExtracto) cuerpo = `<div class="vacio"><span class="grande">Falta el extracto</span>${puedeConciliar() ? 'Subilo en “Extractos de la semana”.' : ''}</div>`;
+  else if (!c.movs) cuerpo = '<div class="vacio"><span class="grande">Sin movimientos</span>La cuenta no tuvo movimientos en la semana.</div>';
+  else if (tab === 'grupos') cuerpo = c.grupos.length ? `<div class="tabla-wrap"><table><thead><tr><th>Renglón del archivo</th><th class="num">Movimientos</th><th class="num">Débito</th><th class="num">Crédito</th><th>Conceptos</th></tr></thead><tbody>
+      ${c.grupos.map(g => `<tr><td class="nw"><b>${esc(g.renglon)}</b></td><td class="num">${ent(g.n)}</td><td class="num">${g.deb ? m$(g.deb, mon) : '—'}</td><td class="num">${g.cred ? m$(g.cred, mon) : '—'}</td><td>${celda(g.cats.join(', '))}</td></tr>`).join('')}</tbody></table></div>`
+      : '<div class="vacio">No hubo conceptos para agrupar.</div>';
+  else if (tab === 'pares') {
+    const COMO = { importe: '<span class="badge b-ok">Importe</span>', cheque: '<span class="badge b-acc">N.º cheque</span>', mp06: '<span class="badge b-acc">Con 0,6 %</span>', anula: '<span class="badge b-aviso">Se anulan</span>' };
+    cuerpo = `<div class="tabla-wrap tabla-scroll"><table><thead><tr><th>Fecha</th><th>Movimiento del banco</th><th class="num">Importe</th><th>Renglón del archivo</th><th>Cruce</th></tr></thead><tbody>
+      ${c.pares.map(p => `<tr><td class="mono fecha">${fF(p.f)}</td><td>${celda(p.c, 'class="celda-txt mono"')}</td><td class="num">${m$(p.i, mon)}</td><td>${celda((p.tipo && p.tipo !== '-' ? p.tipo + ' · ' : '') + p.det)}</td><td>${COMO[p.como] || ''}</td></tr>`).join('')}</tbody></table></div>`;
+  } else cuerpo = pend.length ? `<div class="panel-pad">${pend.map(it => tarjetaRev({ ...it, cta: id })).join('')}</div>` : '<div class="vacio"><span class="grande">Nada para revisar</span>Todos los movimientos de la cuenta tienen su renglón.</div>';
+  el.innerHTML = `<div class="encabezado"><div><h1>${esc(cfg.nombre)}</h1><p>${esc(cfg.banco)} · ${mon === 'USD' ? 'dólares' : 'pesos'} · semana del ${fF(S.sem.semana.desde)} al ${fF(S.sem.semana.hasta)}${c.archivo ? ' · ' + esc(c.archivo) : ''}</p></div>
+      <div class="acciones">${BADGE[e]}<a class="btn" href="#/copiar" data-cop="${id}">${ICO.copy}Copiar para tesorería</a></div></div>
+    ${control}
+    <div class="panel"><div class="tabs">${tabs.map(t => `<button type="button" data-tab="${t[0]}" class="${t[0] === tab ? 'activo' : ''}">${t[1]} · ${t[2]}</button>`).join('')}</div>${cuerpo}</div>`;
+  $$('[data-tab]', el).forEach(b => b.onclick = () => { S.tab.cta = b.dataset.tab; vCuenta(el, id); });
+  $$('[data-cop]', el).forEach(a => a.onclick = () => { S.cta = a.dataset.cop; });
+  conectarRev(el);
+}
+
+// ---------------------------------------------------------------------------
+//  Cheques
+// ---------------------------------------------------------------------------
+function chequeVencido(c) { return c.vencido || (c.f && window.Motor.diasEntre(c.f, hoyISO()) > 30); }
+function vCheques(el) {
+  if (!S.sem) return sinSemana(el);
+  const g = G();
+  const pend = g.cheques?.pendientes || [], fut = g.cheques?.futuros || [];
+  const adeb = pend.filter(c => !chequeVencido(c)), venc = pend.filter(chequeVencido);
+  const car = (g.cartera || []).slice().sort((a, b) => a.venc.localeCompare(b.venc));
+  const sum = (l) => l.reduce((a, c) => a + c.imp, 0);
+  const lim = window.Motor.sumarDias(hoyISO(), 30);
+  const car30 = car.filter(c => c.venc <= lim);
+  const tab = S.tab.ch || 'emitidos';
+  const k = controlSaldo('galicia');
+  const filaCh = (c, est) => `<tr><td class="mono fecha">${fF(c.f)}</td><td class="mono">${esc(c.nro)}</td><td>${celda(c.benef)}</td><td class="num">${m$(c.imp)}</td><td>${est}</td></tr>`;
+  let cuerpo;
+  if (tab === 'emitidos') cuerpo = (adeb.length + fut.length) ? `<div class="tabla-wrap tabla-scroll"><table><thead><tr><th>Fecha de pago</th><th>N.º</th><th>Beneficiario</th><th class="num">Importe</th><th>Estado</th></tr></thead><tbody>
+      ${adeb.map(c => filaCh(c, '<span class="badge b-warn">A debitar</span>')).join('')}${fut.map(c => filaCh(c, '<span class="badge b-aviso">Por vencer</span>')).join('')}</tbody></table></div>` : '<div class="vacio">No hay cheques emitidos sin debitar.</div>';
+  else if (tab === 'vencidos') cuerpo = venc.length ? `<div class="panel-pad small muted" style="border-bottom:1px solid var(--line)">Pasaron más de 30 días desde la fecha de pago: ya no se pueden presentar al cobro y no se cuentan en el cashflow. Hay que anularlos y volver a dejar la deuda con el proveedor, o darla de baja si se pagó por otro medio.</div>
+      <div class="tabla-wrap"><table><thead><tr><th>Fecha de pago</th><th>N.º</th><th>Beneficiario</th><th class="num">Importe</th><th>Estado</th></tr></thead><tbody>${venc.map(c => filaCh(c, '<span class="badge b-error_shares">Vencido</span>')).join('')}</tbody></table></div>` : '<div class="vacio">No hay cheques vencidos sin cobrar.</div>';
+  else cuerpo = car.length ? `<div class="tabla-wrap tabla-scroll"><table><thead><tr><th>Vencimiento</th><th>N.º</th><th>Banco</th><th>Cliente</th><th class="num">Importe</th></tr></thead><tbody>${car.map(c => `<tr><td class="mono fecha">${fF(c.venc)}</td><td class="mono">${esc(c.nro)}</td><td>${celda(c.banco)}</td><td>${celda(c.cliente)}</td><td class="num">${m$(c.imp)}</td></tr>`).join('')}</tbody></table></div>` : '<div class="vacio">No se subió el listado de cheques en cartera.</div>';
+  el.innerHTML = `<div class="encabezado"><div><h1>Cheques</h1><p>Los cheques emitidos no bajan el saldo hasta que el banco los debita: mientras tanto quedan acá y en el cashflow. Cuando aparece el débito en el extracto se concilian solos, por número e importe.</p></div></div>
+    <div class="kpis">
+      ${kpi('A debitar en cualquier momento', m0(sum(adeb)), `${adeb.length} cheques con fecha de pago cumplida`, { clase: 'pista' })}
+      ${kpi('Por vencer', m0(sum(fut)), fut.length ? `${fut.length} cheques hasta el ${fF(fut.map(c => c.f).sort().pop())}` : 'Ninguno')}
+      ${kpi('Vencidos sin cobrar', m0(sum(venc)), `${venc.length} cheques para anular`, { clase: venc.length ? 'alerta' : '' })}
+      ${kpi('En cartera a 30 días', m0(sum(car30)), `${car30.length} cheques de terceros para depositar`)}
+    </div>
+    ${k ? `<div class="panel panel-pad" style="margin-bottom:16px"><div class="cuadre-ch">
+      <div><span class="muted small">Saldo del extracto Galicia $</span><b>${m$(k.banco)}</b></div><span class="op">−</span>
+      <div><span class="muted small">Cheques emitidos sin debitar al ${fC(S.sem.semana.hasta)}</span><b>${m$(k.pend)}</b></div><span class="op">=</span>
+      <div><span class="muted small">Saldo del archivo de tesorería</span><b>${k.archivo === null ? '—' : m$(k.archivo)}</b></div>
+      ${k.dif === null ? '' : Math.abs(k.dif) < 0.01 ? '<span class="badge b-ok">Cuadra al centavo</span>' : `<span class="badge b-error_shares">Diferencia ${m$(k.dif)}</span>`}</div></div>` : ''}
+    <div class="panel"><div class="tabs">${[['emitidos', 'Emitidos sin debitar', adeb.length + fut.length], ['vencidos', 'Vencidos sin cobrar', venc.length], ['cartera', 'En cartera', car.length]].map(t => `<button type="button" data-tch="${t[0]}" class="${t[0] === tab ? 'activo' : ''}">${t[1]} · ${t[2]}</button>`).join('')}</div>${cuerpo}</div>`;
+  $$('[data-tch]', el).forEach(b => b.onclick = () => { S.tab.ch = b.dataset.tch; vCheques(el); });
+}
+
+// ---------------------------------------------------------------------------
+//  Cobranzas y pagos (y la lista de recibos por hacer)
+// ---------------------------------------------------------------------------
+function vCobranzas(el) {
+  if (!S.sem) return sinSemana(el);
+  const g = G();
+  const cob = g.cobranzas || [], pag = g.pagos || [];
+  const esCob = esRecibos() || (S.tab.cob || 'cob') === 'cob';
+  const sinR = cob.filter(x => !x.recibo), sinOP = pag.filter(x => !x.op);
+  const f = esRecibos() ? (S.filtro.cob || 'sin') : (S.filtro.cob || 'todas');
+  const lista = esCob ? cob : pag;
+  const filtrada = f === 'sin' ? lista.filter(x => !(esCob ? x.recibo : x.op) && !(esCob && dec('rec:' + x.id))) : lista;
+  const puede = esRecibos() || puedeConciliar();
+  el.innerHTML = `<div class="encabezado"><div><h1>${esRecibos() ? 'Recibos por hacer' : 'Cobranzas y pagos'}</h1><p>${esRecibos() ? 'Cobros que entraron al banco y todavía no tienen recibo en el sistema. Al hacer el recibo, marcalo como hecho.' : 'Cada cobro marcado con R se cruza con los recibos emitidos y cada pago con OP con las órdenes de pago del sistema, por importe.'}</p></div></div>
+    <div class="kpis">
+      ${esRecibos() ? '' : kpi('Cobranzas con recibo', `${cob.length - sinR.length} de ${cob.length}`, 'Letra R en el archivo', { clase: 'pista' })}
+      ${kpi('Recibos por hacer', sinRecibo().length, m$(sinRecibo().reduce((a, x) => a + (x.moneda === 'ARS' ? x.imp : 0), 0)), { clase: sinRecibo().length ? 'alerta' : 'ok' })}
+      ${esRecibos() ? '' : kpi('Pagos con orden de pago', `${pag.length - sinOP.length} de ${pag.length}`, 'OP en el archivo')}
+      ${esRecibos() ? '' : kpi('Pagos sin orden de pago', sinOP.length, m$(sinOP.reduce((a, x) => a + (x.moneda === 'ARS' ? x.imp : 0), 0)))}
+    </div>
+    <div class="panel">${esRecibos() ? '' : `<div class="tabs"><button type="button" data-tcob="cob" class="${esCob ? 'activo' : ''}">Cobranzas · ${cob.length}</button><button type="button" data-tcob="pag" class="${!esCob ? 'activo' : ''}">Pagos · ${pag.length}</button></div>`}
+      <div class="panel-pad" style="padding-bottom:0">${segBtns([['todas', 'Todas'], ['sin', esCob ? 'Sin recibo' : 'Sin orden de pago', esCob ? sinRecibo().length : sinOP.length]], f, 'fcob')}</div>
+      ${filtrada.length ? `<div class="tabla-wrap tabla-scroll"><table><thead><tr><th>Fecha</th><th>Cuenta</th><th>${esCob ? 'Cliente' : 'Proveedor'}</th><th class="num">Importe</th><th>${esCob ? 'Recibo' : 'Orden de pago'}</th>${esCob && puede ? '<th></th>' : ''}</tr></thead><tbody>
+        ${filtrada.map(x => { const comp = esCob ? x.recibo : x.op; const hecho = esCob && !comp && dec('rec:' + x.id);
+          return `<tr><td class="mono fecha">${fF(x.f)}</td><td class="nw">${esc(nombreCta(x.cuenta))}</td><td>${celda(esCob ? x.cliente : x.prov)}</td><td class="num">${m$(x.imp, x.moneda)}</td>
+            <td>${comp ? `<span class="badge b-ok">${esCob ? 'R' : 'OP'} ${esc(comp)}</span>` : hecho ? `<span class="badge b-ok">Hecho</span>` : `<span class="badge b-warn">${esCob ? 'Falta recibo' : 'Falta OP'}</span>`}</td>
+            ${esCob && puede ? `<td class="num">${!comp ? (hecho ? `<button class="btn btn-ghost btn-chico" data-rec="${esc(x.id)}" data-v="0">${ICO.x}Deshacer</button>` : `<button class="btn btn-chico" data-rec="${esc(x.id)}" data-v="1">${ICO.check}Recibo hecho</button>`) : ''}</td>` : ''}</tr>`; }).join('')}</tbody></table></div>`
+        : `<div class="vacio"><span class="grande">${f === 'sin' ? 'Todo al día' : 'Sin movimientos'}</span>${f === 'sin' ? (esCob ? 'No hay cobros sin recibo.' : 'No hay pagos sin orden de pago.') : ''}</div>`}</div>`;
+  $$('[data-tcob]', el).forEach(b => b.onclick = () => { S.tab.cob = b.dataset.tcob; vCobranzas(el); });
+  $$('[data-fcob]', el).forEach(b => b.onclick = () => { S.filtro.cob = b.dataset.fcob; vCobranzas(el); });
+  $$('[data-rec]', el).forEach(b => b.onclick = () => decidir('rec:' + b.dataset.rec, b.dataset.v === '1' ? { hecho: true } : null, b.dataset.v === '1' ? 'Marcado como hecho' : 'Deshecho'));
+}
+
+// ---------------------------------------------------------------------------
+//  Copiar para tesorería
+// ---------------------------------------------------------------------------
+const fmtFormula = (f) => /[A-Za-z]/.test(String(f).replace(/^=/, '')) ? String(f) : String(f).replace(/(\d)\.(\d)/g, '$1,$2');
+function datosCopiar(id) {
+  const c = ctaDatos(id); if (!c || !c.copiar) return null;
+  const aj = ajustesCuenta(id);
+  const cambios = new Map(aj.cambios.map(x => [x.r, x]));
+  // filas de la semana del archivo (con las cuotas corregidas) + renglones nuevos, por fecha
+  const filas = c.copiar.filas.map(x => { const ch = cambios.get(x.r); return ch ? { ...x, deb: ch.ahora > 0 ? ch.ahora : 0, cred: ch.ahora < 0 ? -ch.ahora : 0, nota: `Importe original ${m$(ch.antes).replace('−', '')}`, cambio: true } : x; });
+  for (const n of aj.nuevos) filas.push({ f: n.f, tipo: n.tipo, det: n.det, deb: n.imp > 0 ? n.imp : 0, cred: n.imp < 0 ? -n.imp : 0, nota: n.nota, nuevo: true });
+  filas.sort((a, b) => a.f.localeCompare(b.f) || (a.r || 1e9) - (b.r || 1e9));
+  // renglones del mes: se suma el término de la semana (agrupados + aperturas de comex)
+  const terminos = {};
+  for (const g of c.grupos || []) { const k = g.mes + '|' + g.renglon; terminos[k] = terminos[k] || { deb: 0, cred: 0 }; terminos[k].deb += g.deb; terminos[k].cred += g.cred; }
+  for (const t of aj.terminos) {
+    const res = c.copiar.resumen[t.mes] || [];
+    const ren = window.Motor.renglonDe(t.cat, res); if (!ren) continue;
+    const k = t.mes + '|' + ren.det; terminos[k] = terminos[k] || { deb: 0, cred: 0 };
+    if (t.imp > 0) terminos[k].deb += t.imp; else terminos[k].cred -= t.imp;
+  }
+  const resumen = [];
+  for (const [mes, rs] of Object.entries(c.copiar.resumen || {})) for (const x of rs) {
+    const t = { ...(terminos[mes + '|' + x.det] || { deb: 0, cred: 0 }) };
+    // si el renglón usa una sola columna (como se viene cargando), los dos lados se netean en esa columna
+    if (t.deb && t.cred) {
+      if (!x.fDeb && x.fCred) { t.cred = r2(t.cred - t.deb); t.deb = 0; if (t.cred < 0) { t.deb = -t.cred; t.cred = 0; } }
+      else if (x.fDeb && !x.fCred) { t.deb = r2(t.deb - t.cred); t.cred = 0; if (t.deb < 0) { t.cred = -t.deb; t.deb = 0; } }
+    }
+    const yaCerrado = c.control && c.control.modo === 'cerrado';
+    const sumar = (f, v) => { if (!v || yaCerrado) return f ? fmtFormula(f) : ''; const term = String(r2(v)).replace('.', ','); return f ? fmtFormula(f) + '+' + term : '=' + term; };
+    resumen.push({ mes, det: x.det, deb: sumar(x.fDeb, t.deb), cred: sumar(x.fCred, t.cred), cambia: !!(t.deb || t.cred) && !yaCerrado });
+  }
+  return { filas, resumen, nuevos: aj.nuevos.length, cambios: aj.cambios.length, cerrado: c.control && c.control.modo === 'cerrado' };
+}
+function vCopiar(el) {
+  if (!S.sem) return sinSemana(el);
+  const ids = CUENTAS.filter(c => ctaDatos(c.id) && ctaDatos(c.id).copiar).map(c => c.id);
+  if (!ids.includes(S.cta)) S.cta = ids[0];
+  const d = S.cta ? datosCopiar(S.cta) : null;
+  if (!d) { el.innerHTML = '<div class="panel"><div class="vacio"><span class="grande">Sin datos</span>No se subió el archivo de tesorería en esta semana.</div></div>'; return; }
+  const filasTSV = [];
+  let prev = null;
+  for (const x of d.filas) { if (prev && prev !== x.f) filasTSV.push(''); prev = x.f; filasTSV.push([fF(x.f), x.tipo || '', x.det, nAr(x.deb), nAr(x.cred)].join('\t')); }
+  const nuevosTSV = d.filas.filter(x => x.nuevo).map(x => [fF(x.f), x.tipo || '', x.det, nAr(x.deb), nAr(x.cred)].join('\t')).join('\n');
+  const notas = d.filas.filter(x => x.nota && (x.cambio || x.nuevo));
+  el.innerHTML = `<div class="encabezado"><div><h1>Copiar para tesorería</h1><p>Lo conciliado, con las columnas del archivo de tesorería (Fecha · Tipo Op. · Detalle · Débito · Crédito). Se pega en la columna Fecha de la hoja de la cuenta; la columna Saldo no se toca. Los cheques van en su fecha de pago, como hasta ahora.</p></div></div>
+    ${segBtns(ids.map(i => [i, nombreCta(i)]), S.cta, 'hcop')}
+    ${d.cerrado ? '<div class="panel panel-pad aviso-borrador">' + ICO.check + '<span>En el archivo que se subió, esta semana <b>ya estaba conciliada</b> (tiene su “Saldo ok”): no hay nada nuevo para pegar en los renglones del mes.</span></div>' : ''}
+    <div class="panel"><div class="panel-titulo"><h2>Renglones de la semana</h2><div class="acciones">${d.nuevos ? `<button class="btn btn-chico" id="b-cop-nuevos">${ICO.copy}Copiar solo los nuevos (${d.nuevos})</button>` : ''}<button class="btn btn-acento btn-chico" id="b-cop">${ICO.copy}Copiar la semana (${d.filas.length})</button></div></div>
+      <div class="tabla-wrap tabla-scroll"><table class="tabla-excel"><thead><tr><th>Fecha</th><th>Tipo Op.</th><th>Detalle</th><th class="num">Débito</th><th class="num">Crédito</th><th>Nota</th></tr></thead><tbody>
+        ${d.filas.map((x, i) => `${i && d.filas[i - 1].f !== x.f ? '<tr class="separa"><td colspan="6"></td></tr>' : ''}<tr class="${x.nuevo ? 'fila-nueva' : x.cambio ? 'fila-cambio' : ''}"><td class="mono fecha">${fF(x.f)}</td><td class="mono">${esc(x.tipo)}</td><td>${celda(x.det)}</td><td class="num">${x.deb ? nf.format(x.deb) : ''}</td><td class="num">${x.cred ? nf.format(x.cred) : ''}</td><td>${celda(x.nota || '', 'class="celda-txt small muted"')}</td></tr>`).join('')}
+      </tbody></table></div>
+      ${notas.length ? `<div class="panel-pad small" style="border-top:1px solid var(--line)"><b>Notas para escribir al lado (columna de notas):</b> ${notas.map(x => `${esc(x.det)}: ${esc(x.nota)}`).join(' · ')}</div>` : ''}</div>
+    <div class="panel"><div class="panel-titulo"><h2>Renglones del mes</h2><button class="btn btn-chico" id="b-cop-res">${ICO.copy}Copiar fórmulas</button></div>
+      <div class="panel-pad small muted" style="padding-bottom:0">Cada renglón suma un término por semana, como se hace hoy. En verde, los que cambian con esta semana: el último término es el nuevo.</div>
+      <div class="tabla-wrap"><table class="tabla-excel"><thead><tr><th>Renglón</th><th>Débito</th><th>Crédito</th></tr></thead><tbody>
+        ${d.resumen.map(r => `<tr class="${r.cambia ? 'fila-nueva' : ''}"><td class="nw"><b>${esc(r.det)}</b></td><td class="mono">${celda(r.deb)}</td><td class="mono">${celda(r.cred)}</td></tr>`).join('') || '<tr><td colspan="3" class="muted">La hoja no tiene renglones de resumen para este mes.</td></tr>'}
+      </tbody></table></div></div>`;
+  $$('[data-hcop]', el).forEach(b => b.onclick = () => { S.cta = b.dataset.hcop; vCopiar(el); });
+  const copiar = (t, msg) => { try { navigator.clipboard.writeText(t).then(() => toast(msg), () => toast('No se pudo copiar: probá de nuevo', true)); } catch (e) { toast('No se pudo copiar: probá de nuevo', true); } };
+  $('#b-cop').onclick = () => copiar(filasTSV.join('\n'), 'Renglones copiados: pegalos en la columna Fecha de la hoja');
+  const bn = $('#b-cop-nuevos'); if (bn) bn.onclick = () => copiar(nuevosTSV, 'Renglones nuevos copiados');
+  $('#b-cop-res').onclick = () => copiar(d.resumen.map(r => [r.det, r.deb, r.cred].join('\t')).join('\n'), 'Fórmulas copiadas');
+}
+
+// ---------------------------------------------------------------------------
+//  Cashflow
+// ---------------------------------------------------------------------------
+function catComp(d) {
+  const t = normal(d);
+  if (/franchris/.test(t)) return null; // transferencias entre cuentas propias
+  if (/prestamo|leasing|cuota/.test(t)) return 'prest';
+  if (/sicore|sire|\biva\b|arciba|iibb|convenio|cargas sociales|tasa|ganancias|afip|arca|sellos|monotributo|vep/.test(t)) return 'imp';
+  if (/sueldo|\bsac\b|haberes|aguinaldo|liq final/.test(t)) return 'sueldos';
+  return 'otros';
+}
+function vCashflow(el) {
+  if (!S.sem) return sinSemana(el);
+  const g = G(), hoy = hoyISO();
+  const saldoHoy = CUENTAS.filter(c => c.moneda === 'ARS').reduce((a, c) => { const k = controlSaldo(c.id); return a + (k && k.banco ? k.banco : 0); }, 0);
+  const comp = (g.compromisos || []).filter(x => x.moneda === 'ARS' && catComp(x.det));
+  const pend = (g.cheques?.pendientes || []).filter(c => !chequeVencido(c)), fut = g.cheques?.futuros || [];
+  const semanal = (S.filtro.hor || 'semanas') === 'semanas';
+  const clave = (f) => {
+    if (!semanal) return f.slice(0, 7);
+    const d = new Date(f + 'T12:00:00Z'); d.setUTCDate(d.getUTCDate() - ((d.getUTCDay() + 6) % 7)); return d.toISOString().slice(0, 10);
+  };
+  const B = new Map();
+  const add = (k, col, v) => { if (!B.has(k)) B.set(k, { prest: 0, imp: 0, sueldos: 0, otros: 0, chE: 0, chC: 0 }); B.get(k)[col] += v; };
+  const k0 = clave(hoy);
+  comp.forEach(x => add(clave(x.f < hoy ? hoy : x.f), catComp(x.det), x.imp));
+  pend.forEach(c => add(k0, 'chE', -c.imp));
+  fut.forEach(c => add(clave(c.f < hoy ? hoy : c.f), 'chE', -c.imp));
+  (g.cartera || []).forEach(c => add(clave(c.venc < hoy ? hoy : c.venc), 'chC', c.imp));
+  let keys = [...B.keys()].sort();
+  keys = semanal ? keys.slice(0, 8) : keys.slice(0, 7);
+  const MES = ['ene', 'feb', 'mar', 'abr', 'may', 'jun', 'jul', 'ago', 'sep', 'oct', 'nov', 'dic'];
+  const etq = (k) => semanal ? `Semana del ${fC(k)}` : `${MES[+k.slice(5, 7) - 1]} ${k.slice(0, 4)}`;
+  let acc = saldoHoy;
+  const filas = keys.map(k => { const b = B.get(k); const neto = b.prest + b.imp + b.sueldos + b.otros + b.chE + b.chC; acc += neto; return { k, b, neto, acc }; });
+  const lim = window.Motor.sumarDias(hoy, 30);
+  const egr30 = comp.filter(x => x.f <= lim && x.imp < 0).reduce((a, x) => a + x.imp, 0) - pend.reduce((a, c) => a + c.imp, 0) - fut.filter(c => c.f <= lim).reduce((a, c) => a + c.imp, 0);
+  const ing30 = (g.cartera || []).filter(c => c.venc <= lim).reduce((a, c) => a + c.imp, 0);
+  const max = Math.max(...filas.map(f => Math.abs(f.neto)), 1);
+  el.innerHTML = `<div class="encabezado"><div><h1>Cashflow</h1><p>Parte del saldo real de los bancos en pesos y suma lo comprometido: los renglones futuros del archivo de tesorería (préstamos, impuestos, sueldos), los cheques emitidos sin debitar y los cheques en cartera. No incluye ventas ni cobranzas nuevas, ni las transferencias entre cuentas propias.</p></div></div>
+    <div class="kpis">
+      ${kpi('Saldo en bancos', m0(saldoHoy), `Pesos · extractos al ${fC(S.sem.semana.hasta)}`, { clase: 'pista' })}
+      ${kpi('Salidas a 30 días', m0(egr30), 'Compromisos y cheques emitidos')}
+      ${kpi('Cheques a cobrar a 30 días', m0(ing30), 'Cheques en cartera')}
+      ${kpi('Saldo después de compromisos', m0(saldoHoy + egr30 + ing30), 'A 30 días, sin ventas ni cobranzas', { clase: saldoHoy + egr30 + ing30 < 0 ? 'alerta' : '' })}
+    </div>
+    ${segBtns([['semanas', 'Próximas 8 semanas'], ['meses', 'Próximos meses']], semanal ? 'semanas' : 'meses', 'hor')}
+    <div class="panel"><div class="panel-titulo"><h2>Compromisos por ${semanal ? 'semana' : 'mes'}</h2><span class="ayuda">En millones de pesos</span></div><div class="tabla-wrap"><table class="tabla-cf"><thead><tr><th>${semanal ? 'Semana' : 'Mes'}</th><th class="num">Préstamos</th><th class="num">Impuestos</th><th class="num">Sueldos</th><th class="num">Otros</th><th class="num">Ch. propios</th><th class="num">Ch. cartera</th><th class="num">Neto</th><th class="num">Acumulado</th></tr></thead><tbody>
+      ${filas.map(f => `<tr><td class="nw"><b>${etq(f.k)}</b></td>${['prest', 'imp', 'sueldos', 'otros', 'chE', 'chC'].map(c => `<td class="num">${f.b[c] ? mM(f.b[c]) : '—'}</td>`).join('')}<td class="num"><b class="${f.neto < 0 ? 'txt-neg' : 'txt-ok'}">${mM(f.neto)}</b></td><td class="num"><b class="${f.acc < 0 ? 'txt-neg' : ''}">${mM(f.acc)}</b></td></tr>`).join('') || '<tr><td colspan="9" class="muted">Sin compromisos cargados.</td></tr>'}
+    </tbody></table></div></div>
+    ${filas.length ? `<div class="panel"><div class="panel-titulo"><h2>Neto por ${semanal ? 'semana' : 'mes'}</h2><span class="ayuda">Salidas en rojo, entradas en verde</span></div>
+      <div class="panel-pad"><div class="barras-cf">${filas.map(f => `<div class="bcf"><div class="bcf-v"><i class="${f.neto < 0 ? 'neg' : 'pos'}" style="height:${Math.max(3, Math.abs(f.neto) / max * 100)}%"></i></div><small>${etq(f.k).replace('Semana del ', '')}</small></div>`).join('')}</div></div></div>` : ''}`;
+  $$('[data-hor]', el).forEach(b => b.onclick = () => { S.filtro.hor = b.dataset.hor; vCashflow(el); });
+}
+
+// ---------------------------------------------------------------------------
+//  Reglas por banco, búsqueda y Mi cuenta
+// ---------------------------------------------------------------------------
+function vReglas(el) {
+  const R = [
+    ['Todos', 'Payway · Pago PCT · American Express · Tarjeta Naranja · liquidaciones Visa y Mastercard · pagos con transferencia y DEBIN de clientes · Transferencia PEI · liquidaciones de Mercado Pago', 'ACREDITACIONES TARJETAS DE CRED.', 'Suma (las devoluciones van al crédito)'],
+    ['Provincia', 'Cargo a comercios', 'CARGOS A COMERCIOS (COMISIONES)', 'Suma'],
+    ['Todos', 'Impuesto Ley 25.413 (débitos y créditos) y sus reversiones · pago de impuesto de Mercado Pago', 'IMP DEB Y CRED', 'Suma'],
+    ['Todos', 'SIRCREB · ingresos brutos sobre créditos', 'RETENCIONES IIBB', 'Suma'],
+    ['Todos', 'Retención / percepción Tucumán', 'RETENCIONES IIBB TUCUMÁN', 'Suma'],
+    ['Todos', 'IVA tasa general · IVA básico · I.V.A. base', 'IVA CRÉDITO FISCAL', 'Suma'],
+    ['Todos', 'Percepción IVA RG 2408', 'PERCEPCIÓN IVA', 'Suma'],
+    ['Todos', 'Comisiones y gastos de cuenta', 'GASTOS Y COMISIONES BANCARIAS', 'Suma'],
+    ['BBVA', 'GP-COM.TRANS · GP-GASTOS · Comercio ext. gastos de originación', 'COMISIONES COMEX', 'Suma'],
+    ['BBVA', 'GP-IVA TASA · Comercio ext. IVA', 'IVA COMEX', 'Suma'],
+    ['BBVA', 'GP-PERCEP.IV · Comercio ext. IVA percep.', 'PERCEP IVA COMEX', 'Suma'],
+    ['Galicia', 'Débitos automáticos de aseguradoras', 'SEGUROS', 'Suma'],
+    ['Galicia', 'eCheq Galicia / eCheq 48 hs. con número', 'Cheque emitido', 'Por número e importe'],
+    ['Mercado Pago', 'Pagos y transferencias con el 0,6 % incluido', 'Renglón del pago + IMP DEB Y CRED', 'Se separa'],
+    ['Provincia · Macro · BBVA', 'Débito de operaciones diversas · DB.CEXT · transferencias al exterior', 'Pago al exterior', 'Se abre con la liquidación'],
+    ['Todos', 'Cuota de préstamo con otro importe', 'Renglón de la cuota', 'Toma el importe del banco y anota el original'],
+    ['Todos', 'Varios movimientos que suman un renglón (o al revés)', 'Renglón del archivo', 'Se propone para confirmar'],
+    ['Todos', 'Rechazo y reingreso del mismo importe en el día', '—', 'Se anulan entre sí'],
+  ];
+  el.innerHTML = `<div class="encabezado"><div><h1>Reglas por banco</h1><p>Cómo se agrupan los movimientos chicos en los renglones del mes y cómo se cruzan los demás. Salen de la forma en que se viene conciliando: con la semana del 11/12 al 17/12/2026 dieron igual, al centavo, a lo que se había cargado a mano. Un concepto solo se agrupa si la hoja de la cuenta tiene ese renglón en el mes.</p></div></div>
+    <div class="panel"><div class="tabla-wrap"><table><thead><tr><th>Banco</th><th>Concepto del extracto</th><th>Renglón del archivo</th><th>Cómo</th></tr></thead><tbody>
+      ${R.map(r => `<tr><td class="nw"><b>${r[0]}</b></td><td>${celda(r[1])}</td><td>${celda(r[2])}</td><td>${celda(r[3])}</td></tr>`).join('')}</tbody></table></div></div>`;
+}
+function vBuscar(el) {
+  if (!S.sem) return sinSemana(el);
+  const q = normal(S.q), qn = String(S.q || '').replace(/[.\s$]/g, '').replace(',', '.');
+  const res = [];
+  if (q.length >= 2) for (const c of CUENTAS) {
+    const d = ctaDatos(c.id); if (!d) continue;
+    for (const p of d.pares || []) {
+      const t = normal(`${p.c} ${p.det} ${p.tipo}`), imp = Math.abs(p.i).toFixed(2);
+      if (t.includes(q) || (/^\d+(\.\d+)?$/.test(qn) && imp.startsWith(qn))) res.push({ c, f: p.f, txt: p.c, det: p.det, i: p.i });
+    }
+    for (const it of d.revisar || []) for (const x of [...it.banco, ...it.archivo]) {
+      const t = normal(`${x.c || ''} ${x.det || ''}`), imp = Math.abs(x.i).toFixed(2);
+      if (t.includes(q) || (/^\d+(\.\d+)?$/.test(qn) && imp.startsWith(qn))) res.push({ c, f: x.f, txt: x.c || x.det, det: it.titulo, i: x.i });
+    }
+  }
+  el.innerHTML = `<div class="encabezado"><div><h1>Búsqueda</h1><p>${q ? `“${esc(S.q)}” en la semana del ${fF(S.sem.semana.desde)} al ${fF(S.sem.semana.hasta)}` : 'Escribí arriba un importe, un concepto, un número de cheque o un proveedor.'}</p></div></div>
+    <div class="panel">${res.length ? `<div class="tabla-wrap tabla-scroll"><table><thead><tr><th>Cuenta</th><th>Fecha</th><th>Movimiento</th><th>Renglón</th><th class="num">Importe</th></tr></thead><tbody>
+      ${res.slice(0, 300).map(r => `<tr class="click" data-ir="#/cuenta/${r.c.id}"><td class="nw">${esc(r.c.nombre)}</td><td class="mono fecha">${fF(r.f)}</td><td>${celda(r.txt, 'class="celda-txt mono"')}</td><td>${celda(r.det)}</td><td class="num">${m$(r.i, r.c.moneda)}</td></tr>`).join('')}</tbody></table></div>`
+      : `<div class="vacio">${q ? 'No se encontró nada.' : ''}</div>`}</div>`;
+  conectarIr(el);
+}
+function vMiCuenta(el) {
+  const u = S.user || {};
+  el.innerHTML = `<div class="encabezado"><div><h1>Mi cuenta</h1><p>${u.nombre && !String(u.nombre).includes('@') ? esc(u.nombre) + ' · ' : ''}${esc(u.email || '')} · ${esc(nombreRol())}</p></div></div>
+    <div class="panel panel-pad" style="max-width:560px;margin-bottom:16px"><h2 style="margin-bottom:8px">Instalar en el celular</h2><div data-instalar></div></div>
+    <div class="panel panel-pad" style="max-width:560px"><h2 style="margin-bottom:12px">Usuario y contraseña</h2>
+      <p class="muted">Usás el mismo usuario en todas las herramientas de Lucciano's. La contraseña y los permisos se manejan desde el portal.</p>
+      <a class="btn btn-negro" href="${PORTAL}" style="text-decoration:none">Ir al portal</a></div>
+    ${puedeConciliar() && S.sem && S.sem.semana.id > 0 ? `<div class="panel panel-pad" style="max-width:560px;margin-top:16px"><h2 style="margin-bottom:8px">Semana del ${fF(S.sem.semana.desde)} al ${fF(S.sem.semana.hasta)}</h2>
+      <p class="muted">${S.sem.semana.estado === 'cerrada' ? 'Está cerrada: no se pueden hacer cambios.' : 'Cuando esté todo revisado, cerrala para que no se modifique.'}</p>
+      <div class="acciones"><button class="btn" id="b-estado">${S.sem.semana.estado === 'cerrada' ? ICO.unlock + 'Reabrir la semana' : ICO.lock + 'Cerrar la semana'}</button>${esAdmin() ? `<button class="btn btn-rojo" id="b-borrar">${ICO.trash}Borrar la semana</button>` : ''}</div></div>` : ''}`;
+  $$('[data-instalar]', el).forEach(x => pintarInstalar(x));
+  const be = $('#b-estado'); if (be) be.onclick = async () => {
+    const nuevo = S.sem.semana.estado === 'cerrada' ? 'abierta' : 'cerrada';
+    S.sem.semana.estado = nuevo; guardarSemanaLocal(); vMiCuenta(el); toast(nuevo === 'cerrada' ? 'Semana cerrada' : 'Semana reabierta');
+    try { await api(`/api/semana/${S.sem.semana.id}/estado`, { method: 'POST', body: { estado: nuevo } }); await cargarTablero(); S.marco = null; router(); }
+    catch (e) { toast('No se guardó: ' + e.message, true); }
+  };
+  const bb = $('#b-borrar'); if (bb) bb.onclick = async () => {
+    if (!await confirmar('Se borra la semana con todo lo revisado. Después se puede volver a subir.', { boton: 'Borrar', peligro: true })) return;
+    try { await api(`/api/semana/${S.sem.semana.id}`, { method: 'DELETE' }); try { localStorage.removeItem(rapidaClave('/api/semana/' + S.sem.semana.id)); } catch (e) { /* sin storage */ } S.sem = null; S.semId = null; await cargarTablero(); S.marco = null; location.hash = '#/inicio'; toast('Semana borrada'); }
+    catch (e) { toast(e.message, true); }
+  };
+}
+
+// ===========================================================================
+//  Marco común de Herramientas: botón "‹ Herramientas" y ruta arriba (igual en todas las apps)
+// ===========================================================================
+(function marcoHerramientas() {
+  try { if (localStorage.getItem('herr_portal') === '0') return; } catch (e) { /* sin storage */ }
+  document.head.insertAdjacentHTML('beforeend', `<style id="herr-marco">
+    .herr-volver { display: flex !important; align-items: center; gap: 9px; margin: 0 0 14px; padding: 10px 12px !important; border-radius: 12px !important; background: #15140f !important; color: #fff !important; text-decoration: none !important; font: 600 14px/1.1 'Instrument Sans', system-ui, sans-serif !important; box-shadow: none !important; }
+    .herr-volver:hover { background: #2c2a22 !important; }
+    .herr-volver svg { width: 16px !important; height: 16px !important; flex: none; color: #fff !important; }
+    .herr-volver b { flex: 1; font-weight: 600; }
+    .herr-ruta { display: inline-flex; align-items: center; gap: 8px; font-weight: 500; }
+    .herr-ruta a { color: inherit; opacity: .6; text-decoration: none; }
+    .herr-ruta a:hover { opacity: 1; text-decoration: underline; }
+    .herr-ruta i { font-style: normal; opacity: .45; }
+  </style>`);
+  const FLECHA = '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round"><path d="M15 18l-6-6 6-6"/></svg>';
+  const GRILLA = '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><rect x="3" y="3" width="7" height="7" rx="1.5"/><rect x="14" y="3" width="7" height="7" rx="1.5"/><rect x="3" y="14" width="7" height="7" rx="1.5"/><rect x="14" y="14" width="7" height="7" rx="1.5"/></svg>';
+  const poner = () => {
+    document.querySelectorAll('aside.side').forEach(s => {
+      if (s.querySelector('.herr-volver')) return;
+      const br = s.querySelector(':scope > .brand, :scope > .v-brand');
+      (br || s).insertAdjacentHTML(br ? 'afterend' : 'afterbegin', `<a class="herr-volver" href="https://herramientas.luccianos.com.ar" title="Volver a Herramientas">${FLECHA}<b>Herramientas</b>${GRILLA}</a>`);
+    });
+    document.querySelectorAll('header.top .crumbs').forEach(c => {
+      if (!c.querySelector('.herr-ruta')) c.insertAdjacentHTML('afterbegin', `<span class="herr-ruta"><a href="https://herramientas.luccianos.com.ar">Herramientas</a><i>/</i><span>Conciliaciones</span><i>/</i></span> `);
+    });
+  };
+  new MutationObserver(poner).observe(document.documentElement, { childList: true, subtree: true });
+  poner();
+})();
+
+/* ---- Aviso de versión nueva (igual en todas las herramientas) ---- */
+(function avisoVersionNueva() {
+  const APP = 'Conciliaciones', MODO = 'v', BUILD = '';
+  let mostrado = false, base = null;
+  try { const u = new URL(location.href); if (u.searchParams.has('act')) { u.searchParams.delete('act'); history.replaceState(history.state, '', u.pathname + u.search + u.hash); } } catch (e) { /* nada */ }
+  async function hayNueva() {
+    if (MODO === 'v') {
+      const s = document.querySelector('script[src*="app.js"]');
+      const actual = s && (s.getAttribute('src').match(/[?&]v=([^&]+)/) || [])[1];
+      if (!actual) return false;
+      const html = await (await fetch('index.html?_v=' + Date.now(), { cache: 'no-store' })).text();
+      const nueva = (html.match(/app\.js\?v=([^"'&]+)/) || [])[1];
+      return !!nueva && nueva !== actual;
+    }
+    const html = await (await fetch(location.pathname + '?_v=' + Date.now(), { cache: 'no-store' })).text();
+    if (base === null) { base = html; return false; }
+    return html !== base;
+  }
+  async function actualizar(b) {
+    b.disabled = true; b.textContent = 'Actualizando…';
+    try {
+      if (navigator.serviceWorker) for (const r of await navigator.serviceWorker.getRegistrations()) await r.unregister();
+      if ('caches' in window) for (const k of await caches.keys()) await caches.delete(k);
+    } catch (e) { /* igual se recarga */ }
+    try { const u = new URL(location.href); u.searchParams.set('act', Date.now()); location.replace(u.toString()); } catch (e) { location.reload(); }
+  }
+  function mostrar() {
+    if (mostrado) return; mostrado = true;
+    document.head.insertAdjacentHTML('beforeend', `<style id="herr-version">
+      .herr-version { position: fixed; left: 50%; bottom: calc(18px + env(safe-area-inset-bottom, 0px)); transform: translateX(-50%); z-index: 9999;
+        display: flex; align-items: center; gap: 14px; padding: 10px 10px 10px 18px; border-radius: 999px; background: #15140f; color: #fff;
+        font: 500 14px/1.2 'Instrument Sans', system-ui, sans-serif; box-shadow: 0 14px 34px rgba(21,20,15,.25); animation: herr-v-in .35s cubic-bezier(.16,1,.3,1); max-width: calc(100vw - 24px); }
+      .herr-version b { font-weight: 600; }
+      .herr-version button { border: 0; border-radius: 999px; padding: 9px 16px; background: #A8C686; color: #1d2f0d; font: 700 13.5px 'Instrument Sans', system-ui, sans-serif; cursor: pointer; white-space: nowrap; }
+      .herr-version button:hover { background: #b9d59a; }
+      @keyframes herr-v-in { from { opacity: 0; transform: translate(-50%, 12px); } }
+      @media (max-width: 860px) { .herr-version { bottom: calc(86px + env(safe-area-inset-bottom, 0px)); } }
+    </style>`);
+    const d = document.createElement('div');
+    d.className = 'herr-version'; d.setAttribute('role', 'status');
+    d.innerHTML = `<span><b>Hay una versión nueva</b> de ${APP}</span><button type="button">Actualizar</button>`;
+    d.querySelector('button').onclick = (e) => actualizar(e.currentTarget);
+    document.body.appendChild(d);
+  }
+  document.addEventListener('click', (e) => {
+    const b = e.target && e.target.closest && e.target.closest('#b-actualizar, #v-refrescar');
+    if (b) hayNueva().then(n => { if (n) actualizar(document.createElement('button')); }).catch(() => null);
+  }, true);
+  const revisar = () => { if (!mostrado && navigator.onLine !== false) hayNueva().then(n => { if (n) mostrar(); }).catch(() => null); };
+  setTimeout(revisar, 4000);
+  setInterval(revisar, 3 * 60e3);
+  document.addEventListener('visibilitychange', () => { if (document.visibilityState === 'visible') revisar(); });
+})();
+
+/* ==== Celular (2026-12-09, igual en todas las apps): en el celu cada tabla pasa a tarjetas. Esto le pone a cada
+   celda el nombre de su columna (data-l) para que se lea "Columna ... valor". En la compu no cambia nada. ==== */
+(function () {
+  const celu = window.matchMedia('(max-width: 700px)');
+  function etiquetar() {
+    if (!celu.matches) return;
+    document.querySelectorAll('table:not(.no-tarjeta):not(.tcelu)').forEach(t => {
+      if (t.closest('.no-tarjeta, svg')) return;
+      if (!t.tBodies.length || !t.offsetWidth) return;
+      const caja = t.parentElement;
+      if (t.offsetWidth <= Math.min(caja ? caja.clientWidth : innerWidth, document.documentElement.clientWidth) + 2) return;
+      t.classList.add('tcelu');
+    });
+    document.querySelectorAll('table.tcelu').forEach(t => {
+      const cab = t.tHead && t.tHead.rows.length ? t.tHead.rows[t.tHead.rows.length - 1] : null;
+      if (!cab) { t.querySelectorAll('td:not([data-l])').forEach(td => td.setAttribute('data-l', '')); return; }
+      const nombres = [];
+      for (const th of cab.cells) { const n = (th.textContent || '').replace(/[↑↓↕▲▼]/g, '').trim(); for (let i = 0; i < (th.colSpan || 1); i++) nombres.push(n); }
+      for (const tb of [...t.tBodies, ...(t.tFoot ? [t.tFoot] : [])]) for (const tr of tb.rows) {
+        let i = 0;
+        for (const td of tr.cells) { if (!td.hasAttribute('data-l')) td.setAttribute('data-l', td.colSpan > 1 ? '' : (nombres[i] || '')); i += td.colSpan || 1; }
+      }
+    });
+  }
+  let pend = 0;
+  const mo = new MutationObserver(() => { if (!pend) pend = requestAnimationFrame(() => { pend = 0; etiquetar(); }); });
+  const arrancar = () => { etiquetar(); mo.observe(document.body, { childList: true, subtree: true }); };
+  if (document.body) arrancar(); else document.addEventListener('DOMContentLoaded', arrancar);
+  celu.addEventListener?.('change', etiquetar);
+})();
