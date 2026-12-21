@@ -1133,3 +1133,8 @@ tr.fila-cambio td { background: var(--warn-bg); }
   .cuadre-ch .op { display: none; }
   .barras-cf { height: 130px; gap: 4px; } .bcf small { font-size: 9.5px; }
 }
+/* Movimientos: el formulario se apila en pantallas angostas */
+.mov-form { grid-template-columns: repeat(auto-fit, minmax(210px, 1fr)); }
+.mov-form .seg { flex-wrap: nowrap; }
+.mov-form .seg button { white-space: nowrap; }
+.archivo-acc { flex-wrap: wrap; }

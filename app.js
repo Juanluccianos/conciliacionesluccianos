@@ -3,7 +3,8 @@
  *  Vanilla JS, sin build. La lectura de extractos y el cruce los hace motor.js en el navegador;
  *  el Worker conciliaciones-api guarda el resultado de cada semana y las decisiones de las personas.
  *  Rutas por hash: #/inicio, #/extractos, #/revisar, #/cuentas, #/cuenta/ID, #/cheques, #/cobranzas,
- *                  #/copiar, #/cashflow, #/reglas, #/buscar, #/micuenta
+ *                  #/movimientos, #/archivo, #/cashflow, #/reglas, #/buscar, #/micuenta
+ *  El archivo de tesorería vive en la app (libro.js arma el Excel con el formato de siempre).
  *  Misma base visual y de código que Monitoreo BPM / POES y Asientos (marco común de Herramientas).
  * ============================================================================= */
 'use strict';
@@ -93,7 +94,7 @@ function redibujoSuave(dibujar) {
 
 /* ---- Pantallas rápidas: todas las pantallas abren al instante con lo último guardado (por persona) y se
    actualizan de fondo. Después de cualquier cambio se borra lo guardado. ---- */
-const RAPIDAS = /^\/api\/(yo|personas|tablero|semana\/\d+)$/;
+const RAPIDAS = /^\/api\/(yo|personas|tablero|semana\/\d+|libro)$/;
 const RAPIDA_FRESCA_MS = 15000;
 const rapidaEnCurso = new Set();
 let rapidaRedibujo = null;
@@ -346,6 +347,7 @@ function elegirSemana(id) {
 // Guardar una decisión: se ve al instante y se guarda por detrás
 async function decidir(item, datos, msg) {
   if (!S.sem) return;
+  if (S.sem.semana.libro_version && !String(item).startsWith('rec:')) { toast('Esta semana ya pasó al archivo de tesorería: no se puede cambiar. Para corregir, cargá el movimiento.', true); return; }
   const antes = S.sem.decisiones[item];
   if (datos === null) delete S.sem.decisiones[item];
   else S.sem.decisiones[item] = { datos, por: S.user.email, at: new Date().toISOString() };
@@ -392,11 +394,12 @@ function controlSaldo(id) {
   const aj = ajustesCuenta(id);
   const extra = aj.nuevos.reduce((a, x) => a + x.imp, 0) + aj.terminos.reduce((a, x) => a + x.imp, 0) + aj.cambios.reduce((a, x) => a + (x.ahora - x.antes), 0);
   let base = null, inicial = null, origen = '';
-  if (k.marcador && k.marcador.f === k.marcadorEsperado) { base = k.marcador.saldo; inicial = r2(base - (k.saldoIni || 0)); origen = `“Saldo ok” del ${fC(k.marcador.f)} + la semana`; }
+  let filas = k.filasSemana;
+  if (k.marcador && k.marcador.f === k.marcadorEsperado) { base = k.marcador.saldo; inicial = r2(base - (k.saldoIni || 0)); origen = `“Saldo ok” del ${fC(k.marcador.f)} + la semana`; if (k.filasDesdeMarca !== null && k.filasDesdeMarca !== undefined) filas = k.filasDesdeMarca; }
   else if (k.baseBloque !== null && k.baseBloque !== undefined) { base = k.baseBloque; inicial = r2(k.saldoBancoBloque - (k.saldoIni || 0)); origen = 'Saldo banco del pie − cheques + la semana'; }
   else if (k.marcador && !c.movs && !k.nFilasSemana && (!k.ultMov || k.ultMov <= k.marcador.f)) { base = k.marcador.saldo; inicial = r2(base - (k.saldoIni || 0)); origen = `“Saldo ok” del ${fC(k.marcador.f)} (sin movimientos)`; }
   if (base === null) return { archivo: null, esperado, dif: null, pend, banco: k.saldoFin, modo: 'sinmarcador', falta: k.marcadorEsperado };
-  const archivo = r2(base + k.filasSemana + k.grupos + extra);
+  const archivo = r2(base + filas + k.grupos + extra);
   return { archivo, esperado, dif: r2(archivo - esperado), pend, banco: k.saldoFin, modo: 'abierto', inicial, origen };
 }
 function estadoCta(id) {
@@ -424,7 +427,8 @@ const RUTAS = [
   { re: /^#\/cuenta\/([a-z_]+)$/, v: vCuenta, nav: 'cuentas', miga: 'Trabajo / Cuentas / <b>Cuenta</b>' },
   { re: /^#\/cheques$/, v: vCheques, nav: 'cheques', miga: 'Tesorería / <b>Cheques</b>' },
   { re: /^#\/cobranzas$/, v: vCobranzas, nav: 'cobranzas', miga: 'Tesorería / <b>Cobranzas y pagos</b>', recibos: true },
-  { re: /^#\/copiar$/, v: vCopiar, nav: 'copiar', miga: 'Tesorería / <b>Copiar para tesorería</b>' },
+  { re: /^#\/movimientos$/, v: vMovimientos, nav: 'movimientos', miga: 'Tesorería / <b>Movimientos</b>' },
+  { re: /^#\/archivo$/, v: vArchivo, nav: 'archivo', miga: 'Tesorería / <b>Archivo de tesorería</b>' },
   { re: /^#\/cashflow$/, v: vCashflow, nav: 'cashflow', miga: 'Tesorería / <b>Cashflow</b>' },
   { re: /^#\/reglas$/, v: vReglas, nav: 'reglas', miga: 'Configuración / <b>Reglas por banco</b>' },
   { re: /^#\/buscar$/, v: vBuscar, nav: '', miga: '<b>Búsqueda</b>' },
@@ -467,7 +471,8 @@ function shell(r) {
         <div class="grp-t">Tesorería</div>
         ${it('cheques', 'cheque', 'Cheques')}
         ${it('cobranzas', 'swap', 'Cobranzas y pagos', '<span class="cnt" data-cnt="recibos"></span>')}
-        ${it('copiar', 'copy', 'Copiar para tesorería')}
+        ${it('movimientos', 'plus', puedeConciliar() ? 'Cargar movimientos' : 'Movimientos', '<span class="cnt" data-cnt="movs"></span>')}
+        ${it('archivo', 'doc', 'Archivo de tesorería')}
         ${it('cashflow', 'chart', 'Cashflow')}
         <div class="grp-t">Configuración</div>
         ${it('reglas', 'gear', 'Reglas por banco')}`;
@@ -489,19 +494,19 @@ function shell(r) {
     <nav class="mnav" aria-label="Secciones">
       ${esRecibos() ? `<a href="#/cobranzas" class="activo">${ICO.swap}Recibos<span class="cnt hot" data-cnt="recibos"></span></a><a href="#/micuenta" class="${a === '' ? 'activo' : ''}">${ICO.home}Mi cuenta</a>` : `
       <a href="#/inicio" class="${a === 'inicio' ? 'activo' : ''}">${ICO.home}Inicio</a>
-      ${puedeConciliar() ? `<a href="#/extractos" class="${a === 'extractos' ? 'activo' : ''}">${ICO.upload}Extractos</a>` : ''}
+      ${puedeConciliar() ? `<a href="#/movimientos" class="${a === 'movimientos' ? 'activo' : ''}">${ICO.plus}Movimientos</a>` : ''}
       <a href="#/revisar" class="${a === 'revisar' ? 'activo' : ''}">${ICO.alert}Revisar<span class="cnt hot" data-cnt="revisar"></span></a>
       <a href="#/cheques" class="${a === 'cheques' ? 'activo' : ''}">${ICO.cheque}Cheques</a>
       <a href="#/cashflow" class="${a === 'cashflow' ? 'activo' : ''}">${ICO.chart}Cashflow</a>`}
     </nav>`;
 }
 function pintarContadores() {
-  const c = { revisar: S.sem ? totRevisar() : '', recibos: S.sem ? sinRecibo().length : '' };
+  const c = { revisar: S.sem ? totRevisar() : '', recibos: S.sem ? sinRecibo().length : '', movs: LB.info ? movsPendientes().length : '' };
   $$('[data-cnt]').forEach(x => { x.textContent = c[x.dataset.cnt] || ''; });
 }
 async function router() {
   if (!S.token) return vistaLogin();
-  let h = location.hash;
+  let h = location.hash === '#/copiar' ? '#/archivo' : location.hash;
   let r = RUTAS.find(x => x.re.test(h));
   if (!r || (esRecibos() && !r.recibos) || (r.conciliar && !puedeConciliar())) { h = rutaInicial(); history.replaceState(null, '', location.pathname + location.search + h); r = RUTAS.find(x => x.re.test(h)); }
   const m = h.match(r.re) || [];
@@ -557,6 +562,7 @@ async function iniciar() {
     const r = await api('/api/yo');
     S.user = r.usuario; S.rol = r.rol;
     await cargarTablero();
+    if (!esRecibos()) cargarLibro().then(pintarContadores).catch(() => null);
   } catch (e) { if (S.token) { $('#app').innerHTML = `<div class="vacio"><span class="grande">No se pudo conectar</span>${esc(e.message)}<p><button class="btn btn-acento" onclick="location.reload()">Reintentar</button></p></div>`; } return; }
   cargarPersonas(() => router());
   if (!location.hash || !RUTAS.some(x => x.re.test(location.hash))) history.replaceState(null, '', location.pathname + location.search + rutaInicial());
@@ -629,7 +635,7 @@ async function vInicio(el) {
       ${kpi('Movimientos de la semana', ent(totMovs), totMovs ? `${String(Math.floor((totMovs - nRev) / totMovs * 10000) / 100).replace('.', ',')} % resueltos solos` : '—')}
       ${kpi('Recibos por hacer', nRec, 'Cobranzas sin recibo en el sistema', { href: '#/cobranzas' })}
     </div>
-    <div class="panel" style="margin-bottom:16px"><div class="panel-titulo"><h2>Cuentas</h2><a class="btn btn-chico" href="#/copiar">${ICO.copy}Copiar para tesorería</a></div>
+    <div class="panel" style="margin-bottom:16px"><div class="panel-titulo"><h2>Cuentas</h2><a class="btn btn-chico" href="#/archivo">${ICO.doc}Archivo de tesorería</a></div>
       <div class="tabla-wrap"><table><thead>${cabCtas}</thead><tbody>${CUENTAS.map(filaCta).join('')}</tbody></table></div></div>
     <div class="dos">
       <div class="panel"><div class="panel-titulo"><h2>Para revisar</h2><a class="btn btn-chico" href="#/revisar">Ver todo</a></div>
@@ -652,6 +658,7 @@ function vCuentas(el) {
 // ---------------------------------------------------------------------------
 const TIPO_ARCH = { archivo: 'Archivo de tesorería', banco: 'Extracto', pagos: 'Órdenes de pago', recibos: 'Recibos emitidos', cartera: 'Cheques en cartera', emitidos: 'Cheques emitidos', liquidacion: 'Liquidación de comex', desconocido: 'No reconocido' };
 async function vExtractos(el) {
+  if (!LB.info) await cargarLibro().catch(() => null);
   if (!S.subida) {
     const def = window.Motor.semanaPorDefecto(hoyISO());
     S.subida = { desde: def.desde, hasta: def.hasta, archivos: [] };
@@ -659,11 +666,14 @@ async function vExtractos(el) {
   const sub = S.subida;
   const filas = sub.archivos.map((a, i) => `<tr><td>${celda(a.nombre)}</td><td>${esc(TIPO_ARCH[a.tipo] || a.tipo)}</td>
       <td>${a.tipo === 'banco' ? `<select data-cta="${i}" class="filtro-sel">${CUENTAS.map(c => `<option value="${c.id}" ${a.cuenta === c.id ? 'selected' : ''}>${esc(c.nombre)}</option>`).join('')}<option value="" ${!a.cuenta ? 'selected' : ''}>Elegir la cuenta…</option></select>` : (a.tipo === 'liquidacion' ? '<span class="muted small">Se usa en “Para revisar”</span>' : '—')}</td>
-      <td>${a.tipo === 'desconocido' ? '<span class="badge b-error_shares">No se reconoce</span>' : a.tipo === 'banco' && !a.cuenta ? '<span class="badge b-warn">Elegí la cuenta</span>' : '<span class="badge b-ok">Leído</span>'}</td>
+      <td>${a.tipo === 'desconocido' ? '<span class="badge b-error_shares">No se reconoce</span>' : a.tipo === 'banco' && !a.cuenta ? '<span class="badge b-warn">Elegí la cuenta</span>' : a.tipo === 'archivo' && LB.info && LB.info.version ? '<span class="badge b-aviso">No hace falta</span>' : '<span class="badge b-ok">Leído</span>'}</td>
       <td class="num"><button class="btn btn-ghost btn-chico" data-quitar="${i}" title="Quitar" aria-label="Quitar">${ICO.x}</button></td></tr>`).join('');
   const tiene = (t) => sub.archivos.some(a => a.tipo === t);
+  const libro = LB.info && LB.info.version;
+  const cerrada = (S.tablero?.semanas || []).find(s => s.desde === sub.desde && s.hasta === sub.hasta && s.estado === 'cerrada');
   const faltanCtas = CUENTAS.filter(c => !sub.archivos.some(a => a.tipo === 'banco' && a.cuenta === c.id));
-  el.innerHTML = `<div class="encabezado"><div><h1>Extractos de la semana</h1><p>Subí todos los archivos juntos, tal como se descargan: los extractos de cada banco, el archivo de tesorería y las bajadas del sistema. La app reconoce cada uno y cruza la semana en esta compu; al servidor va solo el resultado.</p></div></div>
+  el.innerHTML = `<div class="encabezado"><div><h1>Extractos de la semana</h1><p>Subí todos los archivos juntos, tal como se descargan: los extractos de cada banco y las bajadas del sistema.${libro ? ' El archivo de tesorería ya está en la app, con los movimientos cargados.' : ' También el archivo de tesorería.'} La app reconoce cada uno y cruza la semana en esta compu; al servidor va solo el resultado.</p></div></div>
+    ${cerrada ? `<div class="panel panel-pad aviso-borrador" style="margin-bottom:16px">${ICO.lock}<span>La semana del ${fF(sub.desde)} al ${fF(sub.hasta)} <b>ya está cerrada</b>: lo conciliado ya está en el archivo de tesorería. Elegí otras fechas.</span></div>` : ''}
     <div class="panel panel-pad" style="margin-bottom:16px">
       <div class="fila" style="align-items:end;margin-bottom:14px">
         <div class="campo"><label for="s-desde">Desde (viernes)</label><input type="date" id="s-desde" value="${sub.desde}"></div>
@@ -673,11 +683,11 @@ async function vExtractos(el) {
     </div>
     ${sub.archivos.length ? `<div class="panel" style="margin-bottom:16px"><div class="panel-titulo"><h2>Archivos</h2><span class="ayuda">${sub.archivos.length} archivos</span></div>
       <div class="tabla-wrap"><table><thead><tr><th>Archivo</th><th>Qué es</th><th>Cuenta</th><th>Estado</th><th></th></tr></thead><tbody>${filas}</tbody></table></div>
-      <div class="panel-pad small muted" style="border-top:1px solid var(--line)">${!tiene('archivo') ? '<b class="txt-neg">Falta el archivo de tesorería.</b> ' : ''}${faltanCtas.length ? `Sin extracto: ${esc(faltanCtas.map(c => c.nombre).join(', '))}. ` : 'Están todas las cuentas. '}${!tiene('recibos') ? 'Sin recibos emitidos. ' : ''}${!tiene('pagos') ? 'Sin órdenes de pago. ' : ''}${!tiene('cartera') ? 'Sin cheques en cartera.' : ''}</div></div>
-      <div class="acciones" style="justify-content:flex-end"><button class="btn btn-acento btn-grande" id="b-conciliar" ${tiene('archivo') && sub.archivos.some(a => a.tipo === 'banco' && a.cuenta) ? '' : 'disabled'}>${ICO.swap}Conciliar la semana</button></div>` : ''}
+      <div class="panel-pad small muted" style="border-top:1px solid var(--line)">${libro ? `Archivo de tesorería: el de la app${movsPendientes().length ? ` (con ${ent(movsPendientes().length)} movimientos cargados)` : ''}. ` : !tiene('archivo') ? '<b class="txt-neg">Falta el archivo de tesorería.</b> ' : ''}${faltanCtas.length ? `Sin extracto: ${esc(faltanCtas.map(c => c.nombre).join(', '))}. ` : 'Están todas las cuentas. '}${!tiene('recibos') ? 'Sin recibos emitidos. ' : ''}${!tiene('pagos') ? 'Sin órdenes de pago. ' : ''}${!tiene('cartera') ? 'Sin cheques en cartera.' : ''}</div></div>
+      <div class="acciones" style="justify-content:flex-end"><button class="btn btn-acento btn-grande" id="b-conciliar" ${(libro || tiene('archivo')) && !cerrada && sub.archivos.some(a => a.tipo === 'banco' && a.cuenta) ? '' : 'disabled'}>${ICO.swap}Conciliar la semana</button></div>` : ''}
     <div id="res-conc"></div>`;
-  $('#s-desde').onchange = (e) => { sub.desde = e.target.value; };
-  $('#s-hasta').onchange = (e) => { sub.hasta = e.target.value; };
+  $('#s-desde').onchange = (e) => { sub.desde = e.target.value; vExtractos(el); };
+  $('#s-hasta').onchange = (e) => { sub.hasta = e.target.value; vExtractos(el); };
   const drop = $('#drop'), inp = $('#f-arch');
   drop.onclick = (e) => { if (e.target !== inp) inp.click(); };
   drop.onkeydown = (e) => { if (e.key === 'Enter' || e.key === ' ') { e.preventDefault(); inp.click(); } };
@@ -707,11 +717,22 @@ async function conciliar(el, btn) {
   if (!/^\d{4}-\d{2}-\d{2}$/.test(sub.desde) || !/^\d{4}-\d{2}-\d{2}$/.test(sub.hasta) || sub.desde > sub.hasta) { toast('Revisá las fechas de la semana.', true); return; }
   btn.disabled = true; btn.innerHTML = '<span class="cargando"></span>Conciliando…';
   await new Promise(r => setTimeout(r, 30));
-  let res;
-  try { res = window.Motor.conciliarSemana(sub.archivos.filter(a => a.tipo !== 'desconocido'), { desde: sub.desde, hasta: sub.hasta }); }
-  catch (e) { btn.disabled = false; btn.innerHTML = `${ICO.swap}Conciliar la semana`; toast('No se pudo conciliar: ' + e.message, true); return; }
+  let res, libro = null;
+  try {
+    let archivos = sub.archivos.filter(a => a.tipo !== 'desconocido');
+    const info = await refrescarLibro().catch(() => LB.info);
+    if (info && info.version) {
+      btn.innerHTML = '<span class="cargando"></span>Armando el archivo de tesorería…';
+      const r = await armarLibro({ corte: sub.hasta });
+      archivos = [...archivos.filter(a => a.tipo !== 'archivo'), window.Motor.leerArchivo('Archivo de tesorería (app).xlsx', r.buf)];
+      libro = { version: r.version, hasta: r.hasta, movimientos: r.pend };
+      btn.innerHTML = '<span class="cargando"></span>Conciliando…';
+      await new Promise(z => setTimeout(z, 30));
+    }
+    res = window.Motor.conciliarSemana(archivos, { desde: sub.desde, hasta: sub.hasta });
+  } catch (e) { btn.disabled = false; btn.innerHTML = `${ICO.swap}Conciliar la semana`; toast('No se pudo conciliar: ' + e.message, true); return; }
   // partes: lo general y cada cuenta por separado
-  const partes = { general: { desde: res.desde, hasta: res.hasta, generado: res.generado, avisos: res.avisos, archivos: res.archivos, compromisos: res.compromisos, cheques: res.cheques, cartera: res.cartera, cobranzas: res.cobranzas, pagos: res.pagos } };
+  const partes = { general: { desde: res.desde, hasta: res.hasta, generado: res.generado, avisos: res.avisos, archivos: res.archivos, compromisos: res.compromisos, cheques: res.cheques, cartera: res.cartera, cobranzas: res.cobranzas, pagos: res.pagos, libro } };
   for (const c of res.cuentas) partes['cta:' + c.id] = { ...c, copiar: res.copiar[c.id] || null };
   const resumen = {
     revisar_ids: res.cuentas.flatMap(c => c.revisar.map(it => it.id)),
@@ -868,11 +889,10 @@ function vCuenta(el, id) {
       ${c.pares.map(p => `<tr><td class="mono fecha">${fF(p.f)}</td><td>${celda(p.c, 'class="celda-txt mono"')}</td><td class="num">${m$(p.i, mon)}</td><td>${celda((p.tipo && p.tipo !== '-' ? p.tipo + ' · ' : '') + p.det)}</td><td>${COMO[p.como] || ''}</td></tr>`).join('')}</tbody></table></div>`;
   } else cuerpo = pend.length ? `<div class="panel-pad">${pend.map(it => tarjetaRev({ ...it, cta: id })).join('')}</div>` : '<div class="vacio"><span class="grande">Nada para revisar</span>Todos los movimientos de la cuenta tienen su renglón.</div>';
   el.innerHTML = `<div class="encabezado"><div><h1>${esc(cfg.nombre)}</h1><p>${esc(cfg.banco)} · ${mon === 'USD' ? 'dólares' : 'pesos'} · semana del ${fF(S.sem.semana.desde)} al ${fF(S.sem.semana.hasta)}${c.archivo ? ' · ' + esc(c.archivo) : ''}</p></div>
-      <div class="acciones">${BADGE[e]}<a class="btn" href="#/copiar" data-cop="${id}">${ICO.copy}Copiar para tesorería</a></div></div>
+      <div class="acciones">${BADGE[e]}<a class="btn" href="#/archivo">${ICO.doc}Archivo de tesorería</a></div></div>
     ${control}
     <div class="panel"><div class="tabs">${tabs.map(t => `<button type="button" data-tab="${t[0]}" class="${t[0] === tab ? 'activo' : ''}">${t[1]} · ${t[2]}</button>`).join('')}</div>${cuerpo}</div>`;
   $$('[data-tab]', el).forEach(b => b.onclick = () => { S.tab.cta = b.dataset.tab; vCuenta(el, id); });
-  $$('[data-cop]', el).forEach(a => a.onclick = () => { S.cta = a.dataset.cop; });
   conectarRev(el);
 }
 
@@ -948,18 +968,63 @@ function vCobranzas(el) {
 }
 
 // ---------------------------------------------------------------------------
-//  Copiar para tesorería
+//  Archivo de tesorería: vive en la app. Se arma desde la última versión guardada
+//  + los movimientos cargados + lo que agrega cada semana cerrada (libro.js + ExcelJS).
 // ---------------------------------------------------------------------------
 const fmtFormula = (f) => /[A-Za-z]/.test(String(f).replace(/^=/, '')) ? String(f) : String(f).replace(/(\d)\.(\d)/g, '$1,$2');
+const LB = { info: null, bytes: new Map() };
+const hojaDe = (id) => (CUENTAS.find(c => c.id === id) || {}).hoja || id;
+async function cargarLibro() {
+  LB.info = await api('/api/libro', { alCambiar: (d) => { LB.info = d; } });
+  return LB.info;
+}
+const movsPendientes = () => ((LB.info && LB.info.movimientos) || []).filter(x => x.estado === 'pendiente');
+function cargarScript(src) {
+  return new Promise((ok, mal) => { const s = document.createElement('script'); s.src = src; s.onload = ok; s.onerror = () => mal(new Error('No se pudo cargar ' + src + '. Revisá la conexión.')); document.head.appendChild(s); });
+}
+async function exceljsListo() { if (!window.ExcelJS) await cargarScript('exceljs.min.js?v=4.4.0'); }
+async function bytesVersion(id) {
+  if (LB.bytes.has(id)) return LB.bytes.get(id);
+  const url = `${API}/api/libro/${id}/archivo`;
+  let buf = null;
+  try { const c = await caches.open('conc-libro'); const r = await c.match(url); if (r) buf = new Uint8Array(await r.arrayBuffer()); } catch (e) { /* sin cache */ }
+  if (!buf) {
+    const res = await fetch(url, { headers: { Authorization: 'Bearer ' + S.token } });
+    if (!res.ok) { const d = await res.json().catch(() => ({})); throw new Error(d.error || 'No se pudo bajar el archivo de tesorería.'); }
+    buf = new Uint8Array(await res.arrayBuffer());
+    try { const c = await caches.open('conc-libro'); await c.put(url, new Response(buf, { headers: { 'Content-Type': 'application/octet-stream' } })); } catch (e) { /* sin cache */ }
+  }
+  LB.bytes.clear(); LB.bytes.set(id, buf);
+  return buf;
+}
+const movACambio = (x) => ({ tipo: 'alta', hoja: hojaDe(x.cuenta), f: x.datos.f, tipoOp: x.datos.tipoOp || '', det: x.datos.det, imp: x.datos.imp, formula: x.datos.formula || null, nota: x.datos.nota || '' });
+// Arma el archivo: versión guardada + movimientos cargados (hasta el id indicado) + cambios extra
+async function armarLibro({ hasta = Infinity, extra = [], corte, todas = false } = {}) {
+  const info = LB.info || await cargarLibro();
+  if (!info || !info.version) throw new Error('Todavía no se importó el archivo de tesorería.');
+  await exceljsListo();
+  const wb = await window.Libro.abrir(await bytesVersion(info.version.id));
+  const pend = movsPendientes().filter(x => x.id > 0 && x.id <= hasta);
+  const informe = window.Libro.aplicar(wb, [...pend.map(movACambio), ...extra], { corte: corte || hoyISO(), todas });
+  const buf = await window.Libro.aBuffer(wb);
+  return { buf, informe, version: info.version.id, hasta: pend.reduce((a, x) => Math.max(a, x.id), 0), pend: pend.length };
+}
+function descargar(buf, nombre) {
+  const url = URL.createObjectURL(new Blob([buf], { type: 'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet' }));
+  const a = document.createElement('a'); a.href = url; a.download = nombre; document.body.appendChild(a); a.click(); a.remove();
+  setTimeout(() => URL.revokeObjectURL(url), 4000);
+}
+const nombreArchivo = (f = hoyISO()) => `Bancos_Franchris2010_SA_${f.split('-').reverse().join('-')}.xlsx`;
+const corregidasTxt = (inf) => { const h = Object.entries(inf.hojas || {}).filter(([, x]) => x.rotas); return h.length ? `Se corrigieron ${ent(h.reduce((a, [, x]) => a + x.rotas, 0))} fórmulas de saldo que tomaban el débito y el crédito de otra fila (${h.map(([n]) => n).join(', ')}).` : ''; };
+
+// Lo que la semana conciliada agrega al archivo
 function datosCopiar(id) {
   const c = ctaDatos(id); if (!c || !c.copiar) return null;
   const aj = ajustesCuenta(id);
   const cambios = new Map(aj.cambios.map(x => [x.r, x]));
-  // filas de la semana del archivo (con las cuotas corregidas) + renglones nuevos, por fecha
   const filas = c.copiar.filas.map(x => { const ch = cambios.get(x.r); return ch ? { ...x, deb: ch.ahora > 0 ? ch.ahora : 0, cred: ch.ahora < 0 ? -ch.ahora : 0, nota: `Importe original ${m$(ch.antes).replace('−', '')}`, cambio: true } : x; });
   for (const n of aj.nuevos) filas.push({ f: n.f, tipo: n.tipo, det: n.det, deb: n.imp > 0 ? n.imp : 0, cred: n.imp < 0 ? -n.imp : 0, nota: n.nota, nuevo: true });
   filas.sort((a, b) => a.f.localeCompare(b.f) || (a.r || 1e9) - (b.r || 1e9));
-  // renglones del mes: se suma el término de la semana (agrupados + aperturas de comex)
   const terminos = {};
   for (const g of c.grupos || []) { const k = g.mes + '|' + g.renglon; terminos[k] = terminos[k] || { deb: 0, cred: 0 }; terminos[k].deb += g.deb; terminos[k].cred += g.cred; }
   for (const t of aj.terminos) {
@@ -968,6 +1033,7 @@ function datosCopiar(id) {
     const k = t.mes + '|' + ren.det; terminos[k] = terminos[k] || { deb: 0, cred: 0 };
     if (t.imp > 0) terminos[k].deb += t.imp; else terminos[k].cred -= t.imp;
   }
+  const yaCerrado = !!(c.control && c.control.modo === 'cerrado');
   const resumen = [];
   for (const [mes, rs] of Object.entries(c.copiar.resumen || {})) for (const x of rs) {
     const t = { ...(terminos[mes + '|' + x.det] || { deb: 0, cred: 0 }) };
@@ -976,41 +1042,267 @@ function datosCopiar(id) {
       if (!x.fDeb && x.fCred) { t.cred = r2(t.cred - t.deb); t.deb = 0; if (t.cred < 0) { t.deb = -t.cred; t.cred = 0; } }
       else if (x.fDeb && !x.fCred) { t.deb = r2(t.deb - t.cred); t.cred = 0; if (t.deb < 0) { t.cred = -t.deb; t.deb = 0; } }
     }
-    const yaCerrado = c.control && c.control.modo === 'cerrado';
     const sumar = (f, v) => { if (!v || yaCerrado) return f ? fmtFormula(f) : ''; const term = String(r2(v)).replace('.', ','); return f ? fmtFormula(f) + '+' + term : '=' + term; };
-    resumen.push({ mes, det: x.det, deb: sumar(x.fDeb, t.deb), cred: sumar(x.fCred, t.cred), cambia: !!(t.deb || t.cred) && !yaCerrado });
+    resumen.push({ mes, det: x.det, deb: sumar(x.fDeb, t.deb), cred: sumar(x.fCred, t.cred), tDeb: yaCerrado ? 0 : r2(t.deb), tCred: yaCerrado ? 0 : r2(t.cred), cambia: !!(t.deb || t.cred) && !yaCerrado });
   }
-  return { filas, resumen, nuevos: aj.nuevos.length, cambios: aj.cambios.length, cerrado: c.control && c.control.modo === 'cerrado' };
+  // los renglones del mes que todavía no existen en el archivo (mes nuevo) se arman con los del mes anterior
+  for (const k of Object.keys(terminos)) {
+    const [mes, det] = k.split('|');
+    if (yaCerrado || resumen.some(r => r.mes === mes && r.det === det)) continue;
+    const t = terminos[k]; if (!t.deb && !t.cred) continue;
+    resumen.push({ mes, det, deb: t.deb ? '=' + String(r2(t.deb)).replace('.', ',') : '', cred: t.cred ? '=' + String(r2(t.cred)).replace('.', ',') : '', tDeb: r2(t.deb), tCred: r2(t.cred), cambia: true, mesNuevo: true });
+  }
+  return { filas, resumen, nuevos: aj.nuevos.length, cambios: aj.cambios.length, cerrado: yaCerrado };
 }
-function vCopiar(el) {
-  if (!S.sem) return sinSemana(el);
-  const ids = CUENTAS.filter(c => ctaDatos(c.id) && ctaDatos(c.id).copiar).map(c => c.id);
-  if (!ids.includes(S.cta)) S.cta = ids[0];
-  const d = S.cta ? datosCopiar(S.cta) : null;
-  if (!d) { el.innerHTML = '<div class="panel"><div class="vacio"><span class="grande">Sin datos</span>No se subió el archivo de tesorería en esta semana.</div></div>'; return; }
-  const filasTSV = [];
-  let prev = null;
-  for (const x of d.filas) { if (prev && prev !== x.f) filasTSV.push(''); prev = x.f; filasTSV.push([fF(x.f), x.tipo || '', x.det, nAr(x.deb), nAr(x.cred)].join('\t')); }
-  const nuevosTSV = d.filas.filter(x => x.nuevo).map(x => [fF(x.f), x.tipo || '', x.det, nAr(x.deb), nAr(x.cred)].join('\t')).join('\n');
-  const notas = d.filas.filter(x => x.nota && (x.cambio || x.nuevo));
-  el.innerHTML = `<div class="encabezado"><div><h1>Copiar para tesorería</h1><p>Lo conciliado, con las columnas del archivo de tesorería (Fecha · Tipo Op. · Detalle · Débito · Crédito). Se pega en la columna Fecha de la hoja de la cuenta; la columna Saldo no se toca. Los cheques van en su fecha de pago, como hasta ahora.</p></div></div>
-    ${segBtns(ids.map(i => [i, nombreCta(i)]), S.cta, 'hcop')}
-    ${d.cerrado ? '<div class="panel panel-pad aviso-borrador">' + ICO.check + '<span>En el archivo que se subió, esta semana <b>ya estaba conciliada</b> (tiene su “Saldo ok”): no hay nada nuevo para pegar en los renglones del mes.</span></div>' : ''}
-    <div class="panel"><div class="panel-titulo"><h2>Renglones de la semana</h2><div class="acciones">${d.nuevos ? `<button class="btn btn-chico" id="b-cop-nuevos">${ICO.copy}Copiar solo los nuevos (${d.nuevos})</button>` : ''}<button class="btn btn-acento btn-chico" id="b-cop">${ICO.copy}Copiar la semana (${d.filas.length})</button></div></div>
-      <div class="tabla-wrap tabla-scroll"><table class="tabla-excel"><thead><tr><th>Fecha</th><th>Tipo Op.</th><th>Detalle</th><th class="num">Débito</th><th class="num">Crédito</th><th>Nota</th></tr></thead><tbody>
-        ${d.filas.map((x, i) => `${i && d.filas[i - 1].f !== x.f ? '<tr class="separa"><td colspan="6"></td></tr>' : ''}<tr class="${x.nuevo ? 'fila-nueva' : x.cambio ? 'fila-cambio' : ''}"><td class="mono fecha">${fF(x.f)}</td><td class="mono">${esc(x.tipo)}</td><td>${celda(x.det)}</td><td class="num">${x.deb ? nf.format(x.deb) : ''}</td><td class="num">${x.cred ? nf.format(x.cred) : ''}</td><td>${celda(x.nota || '', 'class="celda-txt small muted"')}</td></tr>`).join('')}
-      </tbody></table></div>
-      ${notas.length ? `<div class="panel-pad small" style="border-top:1px solid var(--line)"><b>Notas para escribir al lado (columna de notas):</b> ${notas.map(x => `${esc(x.det)}: ${esc(x.nota)}`).join(' · ')}</div>` : ''}</div>
-    <div class="panel"><div class="panel-titulo"><h2>Renglones del mes</h2><button class="btn btn-chico" id="b-cop-res">${ICO.copy}Copiar fórmulas</button></div>
-      <div class="panel-pad small muted" style="padding-bottom:0">Cada renglón suma un término por semana, como se hace hoy. En verde, los que cambian con esta semana: el último término es el nuevo.</div>
-      <div class="tabla-wrap"><table class="tabla-excel"><thead><tr><th>Renglón</th><th>Débito</th><th>Crédito</th></tr></thead><tbody>
-        ${d.resumen.map(r => `<tr class="${r.cambia ? 'fila-nueva' : ''}"><td class="nw"><b>${esc(r.det)}</b></td><td class="mono">${celda(r.deb)}</td><td class="mono">${celda(r.cred)}</td></tr>`).join('') || '<tr><td colspan="3" class="muted">La hoja no tiene renglones de resumen para este mes.</td></tr>'}
-      </tbody></table></div></div>`;
-  $$('[data-hcop]', el).forEach(b => b.onclick = () => { S.cta = b.dataset.hcop; vCopiar(el); });
-  const copiar = (t, msg) => { try { navigator.clipboard.writeText(t).then(() => toast(msg), () => toast('No se pudo copiar: probá de nuevo', true)); } catch (e) { toast('No se pudo copiar: probá de nuevo', true); } };
-  $('#b-cop').onclick = () => copiar(filasTSV.join('\n'), 'Renglones copiados: pegalos en la columna Fecha de la hoja');
-  const bn = $('#b-cop-nuevos'); if (bn) bn.onclick = () => copiar(nuevosTSV, 'Renglones nuevos copiados');
-  $('#b-cop-res').onclick = () => copiar(d.resumen.map(r => [r.det, r.deb, r.cred].join('\t')).join('\n'), 'Fórmulas copiadas');
+function cambiosCierre() {
+  const hasta = S.sem.semana.hasta, out = [], detalle = [];
+  for (const c of CUENTAS) {
+    const d = ctaDatos(c.id);
+    if (!d || d.sinExtracto) continue;
+    const dc = datosCopiar(c.id);
+    if (!dc || dc.cerrado) { detalle.push({ id: c.id, yaEstaba: true }); continue; }
+    const aj = ajustesCuenta(c.id);
+    const hoja = c.hoja, x = { id: c.id, nuevos: 0, correcciones: 0, terminos: 0, cheques: null };
+    for (const n of aj.nuevos) { out.push({ tipo: 'alta', hoja, f: n.f, tipoOp: n.tipo || '', det: n.det, imp: n.imp, nota: n.nota || '' }); x.nuevos++; }
+    for (const ch of aj.cambios) { out.push({ tipo: 'edicion', hoja, buscar: { f: ch.f, det: ch.det, imp: ch.antes }, imp: ch.ahora, nota: `Importe original ${m$(ch.antes).replace('−', '')}` }); x.correcciones++; }
+    for (const r of dc.resumen) if (r.tDeb || r.tCred) { out.push({ tipo: 'resumen', hoja, mes: r.mes, det: r.det, deb: r.tDeb, cred: r.tCred }); x.terminos++; }
+    out.push({ tipo: 'marcador', hoja, f: hasta });
+    if (c.cheques) {
+      const lista = (d.chequesPend || []).map(q => ({ f: q.f, nro: q.nro, benef: q.benef, imp: q.imp, vencido: window.Motor.diasEntre(q.f, hasta) > 30 }));
+      out.push({ tipo: 'cheques', hoja, saldoBanco: d.control && d.control.saldoFin, lista }); x.cheques = lista.length;
+    }
+    detalle.push(x);
+  }
+  return { cambios: out, detalle };
+}
+
+// ---- Movimientos: lo que se carga a mano (antes, directo en el Excel) ----
+function formMov(x = null) {
+  const d = x ? x.datos : {};
+  const cta = x ? x.cuenta : (localStorage.getItem('conc_mov_cta') || 'galicia');
+  const egreso = x ? d.imp < 0 : true;
+  const imp = x ? (d.formula ? d.formula.replace(/\./g, ',') : nAr(Math.abs(d.imp))) : '';
+  return `<div class="fila mov-form">
+      <div class="campo"><label for="m-cta">Cuenta</label><select id="m-cta">${CUENTAS.map(c => `<option value="${c.id}" ${c.id === cta ? 'selected' : ''}>${esc(c.nombre)}</option>`).join('')}</select></div>
+      <div class="campo"><label for="m-f">Fecha</label><input type="date" id="m-f" value="${esc(d.f || hoyISO())}"></div>
+      <div class="campo"><label for="m-top">Tipo Op.</label><input id="m-top" list="m-tops" maxlength="20" value="${esc(d.tipoOp || '')}" placeholder="R, OP o n.º de cheque"><datalist id="m-tops"><option value="R"><option value="OP"><option value="-"></datalist></div>
+    </div>
+    <div class="campo"><label for="m-det">Detalle</label><input id="m-det" maxlength="160" value="${esc(d.det || '')}" placeholder="Ej. Depósito en efectivo - Paso"></div>
+    <div class="fila mov-form">
+      <div class="campo"><label>Movimiento</label>${segBtns([['ing', 'Ingreso (débito)'], ['egr', 'Egreso (crédito)']], egreso ? 'egr' : 'ing', 'msent')}</div>
+      <div class="campo"><label for="m-imp">Importe</label><input id="m-imp" inputmode="decimal" autocomplete="off" value="${esc(imp)}" placeholder="Ej. 1.234,56 o 29465,28*1630"><small class="muted" id="m-imp-v"></small></div>
+    </div>
+    <div class="campo"><label for="m-nota">Nota</label><input id="m-nota" maxlength="200" value="${esc(d.nota || '')}" placeholder="Opcional"></div>`;
+}
+function leerFormMov(el) {
+  const cuenta = $('#m-cta', el).value, f = $('#m-f', el).value, det = $('#m-det', el).value.trim(), tipoOp = $('#m-top', el).value.trim();
+  const egreso = $('[data-msent].on', el).dataset.msent === 'egr';
+  const imp = window.Libro.leerImporte($('#m-imp', el).value);
+  if (!/^\d{4}-\d{2}-\d{2}$/.test(f)) return { error: 'Falta la fecha.' };
+  if (!det) return { error: 'Falta el detalle.' };
+  if (!imp || !imp.valor) return { error: 'El importe no se entiende. Escribilo como en el Excel: 1.234,56 o 29465,28*1630.' };
+  return { cuenta, datos: { f, tipoOp, det, imp: egreso ? -Math.abs(imp.valor) : Math.abs(imp.valor), formula: imp.formula ? imp.formula.replace(/^-/, '') : null, nota: $('#m-nota', el).value.trim() } };
+}
+function conectarFormMov(el) {
+  $$('[data-msent]', el).forEach(b => b.onclick = () => { $$('[data-msent]', el).forEach(z => z.classList.toggle('on', z === b)); });
+  const vi = () => { const r = window.Libro.leerImporte($('#m-imp', el).value); $('#m-imp-v', el).textContent = r && r.formula ? '= ' + m$(r.valor) : ''; };
+  $('#m-imp', el).oninput = vi; vi();
+}
+async function vMovimientos(el) {
+  const info = LB.info || await cargarLibro();
+  const puede = puedeConciliar();
+  const pend = movsPendientes().slice().sort((a, b) => b.datos.f.localeCompare(a.datos.f) || b.id - a.id);
+  const hoy = hoyISO();
+  if (!info.version) {
+    el.innerHTML = `<div class="encabezado"><div><h1>Movimientos</h1><p>Lo que se hace en el banco se carga acá y pasa solo al archivo de tesorería.</p></div></div>
+      <div class="panel"><div class="vacio"><span class="grande">Falta el archivo de tesorería</span>Primero hay que importar el archivo actual en “Archivo de tesorería”.${esAdmin() ? `<p><a class="btn btn-acento" href="#/archivo">${ICO.doc}Ir a Archivo de tesorería</a></p>` : ''}</div></div>`;
+    return;
+  }
+  const fila = (x) => { const d = x.datos, fut = d.f > hoy, mon = monedaCta(x.cuenta);
+    return `<tr><td class="mono fecha">${fF(d.f)}</td><td class="nw">${esc(nombreCta(x.cuenta))}</td><td class="mono">${esc(d.tipoOp || '')}</td><td>${celda(d.det)}</td>
+      <td class="num">${d.imp > 0 ? m$(d.imp, mon) : ''}</td><td class="num">${d.imp < 0 ? m$(-d.imp, mon) : ''}</td>
+      <td>${fut ? '<span class="badge b-acc">Compromiso</span>' : '<span class="badge b-ok">Para conciliar</span>'}</td><td class="nw small muted">${esc(persona(x.por))}</td>
+      ${puede ? `<td class="num nw">${x.id > 0 ? `<button class="btn btn-ghost btn-chico" data-medit="${x.id}">${ICO.doc}Editar</button><button class="btn btn-ghost btn-chico" data-mborr="${x.id}">${ICO.trash}Borrar</button>` : '<span class="cargando"></span>'}</td>` : ''}</tr>`; };
+  el.innerHTML = `<div class="encabezado"><div><h1>Movimientos</h1><p>Lo que se hace en el banco (transferencias, pagos, depósitos) y los compromisos futuros (cuotas, cheques a fecha, impuestos). Pasa solo al archivo de tesorería: no hace falta abrir el Excel.</p></div></div>
+    ${puede ? `<div class="panel panel-pad" style="margin-bottom:16px" id="mov-nuevo"><h2 style="margin:0 0 12px">Cargar un movimiento</h2>${formMov()}
+      <div class="acciones" style="justify-content:flex-end"><button class="btn btn-acento" id="b-mov">${ICO.plus}Agregar</button></div></div>` : ''}
+    <div class="panel"><div class="panel-titulo"><h2>Cargados</h2><span class="ayuda">${pend.length ? `${ent(pend.length)} movimientos todavía no pasaron al archivo: pasan cuando se cierra la semana` : 'Todo lo cargado ya está en el archivo'}</span></div>
+      ${pend.length ? `<div class="tabla-wrap"><table><thead><tr><th>Fecha</th><th>Cuenta</th><th>Tipo Op.</th><th>Detalle</th><th class="num">Ingreso</th><th class="num">Egreso</th><th>Estado</th><th>Cargó</th>${puede ? '<th></th>' : ''}</tr></thead><tbody>${pend.map(fila).join('')}</tbody></table></div>`
+        : '<div class="vacio"><span class="grande">Sin movimientos pendientes</span>Lo que se cargue aparece acá hasta que se cierre la semana.</div>'}</div>`;
+  if (!puede) return;
+  const caja = $('#mov-nuevo', el);
+  conectarFormMov(caja);
+  $('#m-cta', caja).onchange = (e) => { try { localStorage.setItem('conc_mov_cta', e.target.value); } catch (er) { /* sin storage */ } };
+  $('#b-mov', caja).onclick = async () => {
+    const r = leerFormMov(caja); if (r.error) { toast(r.error, true); return; }
+    // se ve al instante y se guarda por detrás
+    const tmp = { id: -Date.now(), cuenta: r.cuenta, datos: r.datos, estado: 'pendiente', por: S.user.email, at: new Date().toISOString() };
+    LB.info.movimientos = [...(LB.info.movimientos || []), tmp];
+    toast('Movimiento agregado');
+    vMovimientos(el).then(() => { const d = $('#m-det', el); if (d) d.focus(); });
+    try {
+      const res = await api('/api/movimientos', { method: 'POST', body: { cuenta: r.cuenta, datos: r.datos } });
+      LB.info.movimientos = LB.info.movimientos.map(m => m.id === tmp.id ? res.movimiento : m);
+    } catch (e) {
+      LB.info.movimientos = LB.info.movimientos.filter(m => m.id !== tmp.id);
+      toast('No se guardó: ' + e.message, true);
+    }
+    rapidaGuardar(rapidaClave('/api/libro'), LB.info);
+    if (location.hash === '#/movimientos') vMovimientos(el);
+  };
+  $$('[data-mborr]', el).forEach(b => b.onclick = async () => {
+    const id = Number(b.dataset.mborr), x = LB.info.movimientos.find(m => m.id === id); if (!x) return;
+    if (!(await confirmar(`Se borra “${x.datos.det}” del ${fF(x.datos.f)} (${m$(x.datos.imp, monedaCta(x.cuenta))}).`, { boton: 'Borrar', peligro: true }))) return;
+    LB.info.movimientos = LB.info.movimientos.filter(m => m.id !== id); vMovimientos(el); toast('Movimiento borrado');
+    try { await api('/api/movimientos/' + id, { method: 'DELETE' }); }
+    catch (e) { LB.info.movimientos = [...LB.info.movimientos, x]; vMovimientos(el); toast('No se borró: ' + e.message, true); }
+    rapidaGuardar(rapidaClave('/api/libro'), LB.info);
+  });
+  $$('[data-medit]', el).forEach(b => b.onclick = () => {
+    const id = Number(b.dataset.medit), x = LB.info.movimientos.find(m => m.id === id); if (!x) return;
+    modal(`<h2 style="margin-bottom:12px">Editar movimiento</h2>${formMov(x)}<div class="acciones" style="justify-content:flex-end"><button class="btn" data-no>Cancelar</button><button class="btn btn-acento" data-si>${ICO.check}Guardar</button></div>`, {
+      ancho: true,
+      alMontar: (m, cerrar) => {
+        conectarFormMov(m);
+        $('[data-no]', m).onclick = cerrar;
+        $('[data-si]', m).onclick = async () => {
+          const r = leerFormMov(m); if (r.error) { toast(r.error, true); return; }
+          const antes = { ...x };
+          Object.assign(x, { cuenta: r.cuenta, datos: r.datos }); cerrar(); vMovimientos(el); toast('Movimiento guardado');
+          try { await api('/api/movimientos/' + id, { method: 'PUT', body: { cuenta: r.cuenta, datos: r.datos } }); }
+          catch (e) { Object.assign(x, antes); vMovimientos(el); toast('No se guardó: ' + e.message, true); }
+          rapidaGuardar(rapidaClave('/api/libro'), LB.info);
+        };
+      },
+    });
+  });
+}
+
+// ---- Archivo de tesorería: descargar, cerrar la semana, importar, versiones ----
+async function vArchivo(el) {
+  const info = LB.info || await cargarLibro();
+  const v = info.version, pend = movsPendientes();
+  const sem = S.sem && S.sem.semana && S.sem.semana.id > 0 ? S.sem.semana : null;
+  const libSem = G() && G().libro;
+  const puedeCerrar = puedeConciliar() && v && sem && sem.estado !== 'cerrada' && libSem;
+  const origenTxt = (x) => x.origen === 'importado' ? 'Importado' : (() => { const s = (S.tablero?.semanas || []).find(z => z.id === x.semana_id); return s ? `Semana del ${fC(s.desde)} al ${fC(s.hasta)}` : 'Semana cerrada'; })();
+  el.innerHTML = `<div class="encabezado"><div><h1>Archivo de tesorería</h1><p>El archivo de siempre, guardado en la app. Se arma con los movimientos cargados y con cada semana cerrada, y se descarga con el mismo formato: hojas por banco, renglones del mes, “Saldo ok” y cheques pendientes.</p></div></div>
+    ${!v ? `<div class="panel"><div class="vacio"><span class="grande">Todavía no se importó el archivo</span>Se importa una sola vez: el último archivo de tesorería cargado a mano pasa a ser el punto de partida.${esAdmin() ? `<p><button class="btn btn-acento" id="b-imp">${ICO.upload}Importar archivo</button></p>` : ''}</div></div>` : `
+    <div class="kpis">
+      ${kpi('Versión actual', fF(v.creado_at), `${v.origen === 'importado' ? 'Importada' : 'Semana cerrada'} · ${esc(persona(v.creado_por))}`)}
+      ${kpi('Movimientos cargados', ent(pend.length), pend.length ? 'Pasan al cerrar la semana' : 'Todo está en el archivo', { href: '#/movimientos' })}
+      ${kpi('Semana', sem ? `${fC(sem.desde)} al ${fC(sem.hasta)}` : '—', sem ? (sem.estado === 'cerrada' ? 'Cerrada' : libSem ? 'Conciliada, falta cerrarla' : 'Conciliada sin el archivo de la app') : 'Sin semana')}
+    </div>
+    <div class="panel panel-pad" style="margin-bottom:16px"><div class="acciones archivo-acc">
+      <button class="btn btn-acento" id="b-bajar">${ICO.doc}Descargar Excel</button>
+      ${puedeCerrar ? `<button class="btn" id="b-cerrar">${ICO.lock}Cerrar la semana</button>` : ''}
+      ${esAdmin() ? `<button class="btn btn-ghost" id="b-imp">${ICO.upload}Importar archivo</button>` : ''}
+    </div><p class="small muted" style="margin:10px 0 0">Descargar arma el archivo con todo lo cargado hasta ahora. ${puedeCerrar ? 'Cerrar la semana escribe lo conciliado: renglones nuevos, importes de los renglones del mes, el “Saldo ok” y los cheques pendientes del Galicia.' : sem && sem.estado === 'cerrada' ? 'La semana elegida ya está cerrada.' : sem && !libSem ? 'Para cerrar la semana, volvé a conciliarla: así se usa el archivo de la app.' : ''}</p></div>
+    <div class="panel"><div class="panel-titulo"><h2>Versiones</h2><span class="ayuda">Se guardan completas las últimas 15</span></div>
+      <div class="tabla-wrap"><table><thead><tr><th>Fecha</th><th>Origen</th><th>Por</th><th class="num">Tamaño</th><th></th></tr></thead><tbody>
+      ${(info.versiones || []).map(x => `<tr><td class="nw">${fFH(x.creado_at)}</td><td>${celda(origenTxt(x))}</td><td class="nw">${esc(persona(x.creado_por))}</td><td class="num">${ent(Math.round((x.tam || 0) / 1024))} KB</td>
+        <td class="num"><button class="btn btn-ghost btn-chico" data-vbajar="${x.id}">${ICO.doc}Descargar</button></td></tr>`).join('')}
+      </tbody></table></div></div>`}
+    <input type="file" id="f-imp" accept=".xlsx" hidden>`;
+  const bi = $('#b-imp'); if (bi) bi.onclick = () => $('#f-imp').click();
+  $('#f-imp').onchange = (e) => { const f = e.target.files[0]; e.target.value = ''; if (f) importarLibro(f, el); };
+  const bb = $('#b-bajar');
+  if (bb) bb.onclick = async () => {
+    bb.disabled = true; bb.innerHTML = '<span class="cargando"></span>Armando el archivo…';
+    try { const r = await armarLibro({ todas: true }); descargar(r.buf, nombreArchivo()); const t = corregidasTxt(r.informe); toast(t ? 'Archivo descargado. ' + t : 'Archivo descargado'); if (r.informe.avisos.length) toast(r.informe.avisos.join(' '), true); }
+    catch (e) { toast(e.message, true); }
+    finally { bb.disabled = false; bb.innerHTML = `${ICO.doc}Descargar Excel`; }
+  };
+  $$('[data-vbajar]', el).forEach(b => b.onclick = async () => {
+    const x = info.versiones.find(z => z.id === Number(b.dataset.vbajar));
+    try { descargar(await bytesVersion(x.id), x.origen === 'importado' ? (x.nombre || 'Archivo de tesorería.xlsx') : nombreArchivo(String(x.creado_at).slice(0, 10))); }
+    catch (e) { toast(e.message, true); }
+  });
+  const bc = $('#b-cerrar'); if (bc) bc.onclick = () => cerrarSemana(el);
+}
+async function importarLibro(file, el) {
+  let res, buf;
+  try {
+    buf = new Uint8Array(await file.arrayBuffer());
+    await exceljsListo();
+    const wb = await window.Libro.abrir(buf);
+    res = window.Libro.resumenHojas(wb);
+  } catch (e) { toast('No se pudo leer el archivo: ' + e.message, true); return; }
+  const faltan = CUENTAS.filter(c => !res[c.hoja]).map(c => c.hoja);
+  if (CUENTAS.length - faltan.length < 3) { toast('Ese archivo no parece el de tesorería: no tiene las hojas de los bancos.', true); return; }
+  const pend = movsPendientes().length;
+  const filas = CUENTAS.filter(c => res[c.hoja]).map(c => { const x = res[c.hoja]; return `<tr><td class="nw"><b>${esc(c.nombre)}</b></td><td class="num">${ent(x.renglones)}</td><td class="nw">${x.ultimo ? fF(x.ultimo.fecha) : '—'}</td><td class="num">${x.ultimo ? m$(x.ultimo.saldo, c.moneda) : '—'}</td></tr>`; }).join('');
+  modal(`<h2 style="margin-bottom:6px">Importar archivo de tesorería</h2><p class="muted" style="margin:0 0 12px">${esc(file.name)}. Revisá que el último “Saldo ok” de cada cuenta sea el que esperás: desde acá la app sigue sola.</p>
+    <div class="tabla-wrap tabla-scroll" style="max-height:46vh"><table><thead><tr><th>Cuenta</th><th class="num">Renglones</th><th>Último “Saldo ok”</th><th class="num">Saldo</th></tr></thead><tbody>${filas}</tbody></table></div>
+    ${faltan.length ? `<p class="small txt-neg">No están las hojas: ${esc(faltan.join(', '))}.</p>` : ''}
+    ${pend ? `<p class="small txt-neg">Hay ${ent(pend)} movimientos cargados que no pasaron al archivo: al importar se descartan (el archivo nuevo ya tendría que tenerlos).</p>` : ''}
+    <div class="acciones" style="justify-content:flex-end;margin-top:14px"><button class="btn" data-no>Cancelar</button><button class="btn btn-acento" data-si>${ICO.upload}Importar</button></div>`, {
+    ancho: true, foco: false,
+    alMontar: (m, cerrar) => {
+      $('[data-no]', m).onclick = cerrar;
+      $('[data-si]', m).onclick = async (e) => {
+        const b = e.currentTarget; b.disabled = true; b.innerHTML = '<span class="cargando"></span>Importando…';
+        try {
+          const r = await subirLibro(buf, { origen: 'importado', nombre: file.name, resumen: res });
+          LB.bytes.clear(); LB.bytes.set(r.id, buf);
+          await refrescarLibro();
+          cerrar(); toast('Archivo importado: desde ahora la app arma el archivo de tesorería');
+          vArchivo(el);
+        } catch (er) { b.disabled = false; b.innerHTML = `${ICO.upload}Importar`; toast(er.message, true); }
+      };
+    },
+  });
+}
+async function subirLibro(buf, { origen, nombre, resumen, base, hasta, semana }) {
+  const q = new URLSearchParams({ origen, nombre: nombre || '' });
+  if (base) q.set('base', base); if (hasta) q.set('hasta', hasta); if (semana) q.set('semana', semana);
+  const res = await fetch(`${API}/api/libro?${q}`, { method: 'POST', headers: { Authorization: 'Bearer ' + S.token, 'Content-Type': 'application/octet-stream', 'X-Resumen': encodeURIComponent(JSON.stringify(resumen || {})).slice(0, 19000) }, body: buf });
+  const d = await res.json().catch(() => ({}));
+  if (!res.ok) throw new Error(d.error || 'No se pudo guardar el archivo (HTTP ' + res.status + ').');
+  return d;
+}
+async function refrescarLibro() { try { localStorage.removeItem(rapidaClave('/api/libro')); } catch (e) { /* sin storage */ } LB.info = await api('/api/libro', { red: true }); rapidaGuardar(rapidaClave('/api/libro'), LB.info); return LB.info; }
+async function cerrarSemana(el) {
+  const sem = S.sem.semana, lib = G().libro;
+  const info = await refrescarLibro().catch(() => LB.info);
+  if (!info.version || info.version.id !== lib.version) { toast('El archivo de tesorería cambió desde que se concilió esta semana. Volvé a conciliarla y cerrala de nuevo.', true); return; }
+  const { cambios, detalle } = cambiosCierre();
+  const pendRev = todosRevisar().filter(it => !resuelto(it)).length;
+  const conDif = CUENTAS.filter(c => estadoCta(c.id) === 'dif').map(c => c.nombre);
+  const sinExt = CUENTAS.filter(c => { const d = ctaDatos(c.id); return !d || d.sinExtracto; }).map(c => c.nombre);
+  const nMov = movsPendientes().filter(x => x.id > 0 && x.id <= lib.hasta).length;
+  const filas = detalle.map(x => `<tr><td class="nw"><b>${esc(nombreCta(x.id))}</b></td>${x.yaEstaba ? '<td colspan="4" class="muted">Ya tenía su “Saldo ok”: no se toca</td>' : `<td class="num">${x.nuevos || '—'}</td><td class="num">${x.terminos || '—'}</td><td class="num">${x.correcciones || '—'}</td><td class="num">${x.cheques === null ? '—' : ent(x.cheques)}</td>`}</tr>`).join('');
+  const avisos = [
+    pendRev ? `Quedan ${ent(pendRev)} casos sin resolver en “Para revisar”: no pasan al archivo.` : '',
+    conDif.length ? `Cuentas con diferencia de saldo: ${conDif.join(', ')}.` : '',
+    sinExt.length ? `Sin extracto (no se marca el “Saldo ok”): ${sinExt.join(', ')}.` : '',
+  ].filter(Boolean);
+  modal(`<h2 style="margin-bottom:6px">Cerrar la semana del ${fC(sem.desde)} al ${fC(sem.hasta)}</h2>
+    <p class="muted" style="margin:0 0 12px">Pasa al archivo de tesorería: ${nMov ? `${ent(nMov)} movimientos cargados, ` : ''}lo resuelto en la conciliación y el “Saldo ok al ${fF(sem.hasta)}” de cada cuenta.</p>
+    <div class="tabla-wrap tabla-scroll" style="max-height:40vh"><table><thead><tr><th>Cuenta</th><th class="num">Renglones nuevos</th><th class="num">Renglones del mes</th><th class="num">Importes corregidos</th><th class="num">Cheques pendientes</th></tr></thead><tbody>${filas}</tbody></table></div>
+    ${avisos.length ? `<div class="aviso-borrador panel-pad small" style="margin-top:12px">${ICO.alert}<span>${avisos.map(esc).join('<br>')}</span></div>` : ''}
+    <div class="acciones" style="justify-content:flex-end;margin-top:14px"><button class="btn" data-no>Cancelar</button><button class="btn btn-acento" data-si>${ICO.lock}Cerrar la semana</button></div>`, {
+    ancho: true, foco: false,
+    alMontar: (m, cerrar) => {
+      $('[data-no]', m).onclick = cerrar;
+      $('[data-si]', m).onclick = async (e) => {
+        const b = e.currentTarget; b.disabled = true; b.innerHTML = '<span class="cargando"></span>Armando el archivo…';
+        try {
+          const r = await armarLibro({ hasta: lib.hasta, extra: cambios, corte: sem.hasta, todas: true });
+          b.innerHTML = '<span class="cargando"></span>Guardando…';
+          const sub = await subirLibro(r.buf, { origen: 'cierre', nombre: nombreArchivo(sem.hasta), base: lib.version, hasta: lib.hasta, semana: sem.id, resumen: { semana: sem.id, hojas: r.informe.hojas, avisos: r.informe.avisos } });
+          LB.bytes.clear(); LB.bytes.set(sub.id, r.buf);
+          sem.estado = 'cerrada';
+          await Promise.all([refrescarLibro(), cargarTablero().catch(() => null)]);
+          S.marco = null; cerrar();
+          const t = corregidasTxt(r.informe);
+          toast('Semana cerrada: el archivo de tesorería quedó actualizado.' + (t ? ' ' + t : ''));
+          if (r.informe.avisos.length) setTimeout(() => toast(r.informe.avisos.join(' '), true), 2500);
+          router();
+        } catch (er) { b.disabled = false; b.innerHTML = `${ICO.lock}Cerrar la semana`; toast(er.message, true); }
+      };
+    },
+  });
 }
 
 // ---------------------------------------------------------------------------
@@ -1125,8 +1417,10 @@ function vMiCuenta(el) {
       <p class="muted">Usás el mismo usuario en todas las herramientas de Lucciano's. La contraseña y los permisos se manejan desde el portal.</p>
       <a class="btn btn-negro" href="${PORTAL}" style="text-decoration:none">Ir al portal</a></div>
     ${puedeConciliar() && S.sem && S.sem.semana.id > 0 ? `<div class="panel panel-pad" style="max-width:560px;margin-top:16px"><h2 style="margin-bottom:8px">Semana del ${fF(S.sem.semana.desde)} al ${fF(S.sem.semana.hasta)}</h2>
-      <p class="muted">${S.sem.semana.estado === 'cerrada' ? 'Está cerrada: no se pueden hacer cambios.' : 'Cuando esté todo revisado, cerrala para que no se modifique.'}</p>
-      <div class="acciones"><button class="btn" id="b-estado">${S.sem.semana.estado === 'cerrada' ? ICO.unlock + 'Reabrir la semana' : ICO.lock + 'Cerrar la semana'}</button>${esAdmin() ? `<button class="btn btn-rojo" id="b-borrar">${ICO.trash}Borrar la semana</button>` : ''}</div></div>` : ''}`;
+      ${S.sem.semana.libro_version ? `<p class="muted">Está cerrada y ya pasó al archivo de tesorería. Para corregir algo, cargá el movimiento en “Movimientos”.</p>`
+        : LB.info && LB.info.version && S.sem.semana.estado !== 'cerrada' ? `<p class="muted">Cuando esté todo revisado, cerrala desde “Archivo de tesorería”: así lo conciliado pasa al archivo.</p><div class="acciones"><a class="btn" href="#/archivo">${ICO.lock}Ir a cerrar la semana</a>${esAdmin() ? `<button class="btn btn-rojo" id="b-borrar">${ICO.trash}Borrar la semana</button>` : ''}</div>`
+        : `<p class="muted">${S.sem.semana.estado === 'cerrada' ? 'Está cerrada: no se pueden hacer cambios.' : 'Cuando esté todo revisado, cerrala para que no se modifique.'}</p>
+      <div class="acciones"><button class="btn" id="b-estado">${S.sem.semana.estado === 'cerrada' ? ICO.unlock + 'Reabrir la semana' : ICO.lock + 'Cerrar la semana'}</button>${esAdmin() ? `<button class="btn btn-rojo" id="b-borrar">${ICO.trash}Borrar la semana</button>` : ''}</div>`}</div>` : ''}`;
   $$('[data-instalar]', el).forEach(x => pintarInstalar(x));
   const be = $('#b-estado'); if (be) be.onclick = async () => {
     const nuevo = S.sem.semana.estado === 'cerrada' ? 'abierta' : 'cerrada';

@@ -487,7 +487,9 @@ function conciliarCuenta(cta, ext, hoja, sem) {
   const mkPrev = marc.filter(x => x.f < desde).pop();
   const semanaFilas = filasTodas.filter(x => x.f >= desde && x.f <= hasta);
   const control = { saldoIni: ext.saldoIni, saldoFin: ext.saldoFin, modo: mkHasta ? 'cerrado' : 'abierto', marcador: (mkHasta || mkPrev || null), marcadorEsperado: sumarDias(desde, -1),
-    filasSemana: r2(semanaFilas.reduce((a, x) => a + x.imp, 0)), nFilasSemana: semanaFilas.length, grupos: r2(Object.values(grupos).reduce((a, g) => a + g.total, 0)),
+    filasSemana: r2(semanaFilas.reduce((a, x) => a + x.imp, 0)), nFilasSemana: semanaFilas.length,
+    // lo que el saldo corrido suma después del "Saldo ok" anterior (aunque algún renglón esté antes o después de su fecha)
+    filasDesdeMarca: mkPrev ? r2(filasTodas.filter(x => x.r > mkPrev.r && x.f <= hasta).reduce((a, x) => a + x.imp, 0)) : null, grupos: r2(Object.values(grupos).reduce((a, g) => a + g.total, 0)),
     ultMov: ext.ultima || null, saldoBancoBloque: hoja && hoja.saldoBancoBloque !== null && hoja.saldoBancoBloque !== undefined ? r2(hoja.saldoBancoBloque) : null,
     baseBloque: hoja && hoja.saldoBancoBloque ? r2(hoja.saldoBancoBloque - bloque.reduce((a, b) => a + b.imp, 0)) : null };
   // cheques pendientes (solo la cuenta con cheques)
