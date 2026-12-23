@@ -3,7 +3,7 @@
  *  Vanilla JS, sin build. La lectura de extractos y el cruce los hace motor.js en el navegador;
  *  el Worker conciliaciones-api guarda el resultado de cada semana y las decisiones de las personas.
  *  Rutas por hash: #/inicio, #/extractos, #/revisar, #/cuentas, #/cuenta/ID, #/cheques, #/cobranzas,
- *                  #/movimientos, #/archivo, #/cashflow, #/reglas, #/buscar, #/micuenta
+ *                  #/movimientos, #/proximos, #/archivo, #/resumen, #/cashflow, #/reglas, #/buscar, #/micuenta
  *  El archivo de tesorería vive en la app (libro.js arma el Excel con el formato de siempre).
  *  Misma base visual y de código que Monitoreo BPM / POES y Asientos (marco común de Herramientas).
  * ============================================================================= */
@@ -428,6 +428,8 @@ const RUTAS = [
   { re: /^#\/cheques$/, v: vCheques, nav: 'cheques', miga: 'Tesorería / <b>Cheques</b>' },
   { re: /^#\/cobranzas$/, v: vCobranzas, nav: 'cobranzas', miga: 'Tesorería / <b>Cobranzas y pagos</b>', recibos: true },
   { re: /^#\/movimientos$/, v: vMovimientos, nav: 'movimientos', miga: 'Tesorería / <b>Movimientos</b>' },
+  { re: /^#\/proximos$/, v: vProximos, nav: 'proximos', miga: 'Tesorería / <b>Próximos días</b>' },
+  { re: /^#\/resumen$/, v: vResumen, nav: 'resumen', miga: 'Tesorería / <b>Resumen para el mail</b>' },
   { re: /^#\/archivo$/, v: vArchivo, nav: 'archivo', miga: 'Tesorería / <b>Archivo de tesorería</b>' },
   { re: /^#\/cashflow$/, v: vCashflow, nav: 'cashflow', miga: 'Tesorería / <b>Cashflow</b>' },
   { re: /^#\/reglas$/, v: vReglas, nav: 'reglas', miga: 'Configuración / <b>Reglas por banco</b>' },
@@ -471,9 +473,11 @@ function shell(r) {
         <div class="grp-t">Tesorería</div>
         ${it('cheques', 'cheque', 'Cheques')}
         ${it('cobranzas', 'swap', 'Cobranzas y pagos', '<span class="cnt" data-cnt="recibos"></span>')}
-        ${it('movimientos', 'plus', puedeConciliar() ? 'Cargar movimientos' : 'Movimientos', '<span class="cnt" data-cnt="movs"></span>')}
-        ${it('archivo', 'doc', 'Archivo de tesorería')}
+        ${it('movimientos', 'plus', 'Movimientos', '<span class="cnt" data-cnt="movs"></span>')}
+        ${it('proximos', 'cal', 'Próximos días')}
         ${it('cashflow', 'chart', 'Cashflow')}
+        ${it('archivo', 'doc', 'Archivo de tesorería')}
+        ${it('resumen', 'copy', 'Resumen para el mail')}
         <div class="grp-t">Configuración</div>
         ${it('reglas', 'gear', 'Reglas por banco')}`;
   return `<div class="app">
@@ -1099,14 +1103,15 @@ function formMov(x = null) {
   const egreso = x ? d.imp < 0 : true;
   const imp = x ? (d.formula ? d.formula.replace(/\./g, ',') : nAr(Math.abs(d.imp))) : '';
   return `<div class="fila mov-form">
-      <div class="campo"><label for="m-cta">Cuenta</label><select id="m-cta">${CUENTAS.map(c => `<option value="${c.id}" ${c.id === cta ? 'selected' : ''}>${esc(c.nombre)}</option>`).join('')}</select></div>
+      <div class="campo"><label for="m-cta-t">Cuenta</label>${comboHtml('m-cta', cta, nombreCta(cta), 'Escribí o elegí')}</div>
       <div class="campo"><label for="m-f">Fecha</label><input type="date" id="m-f" value="${esc(d.f || hoyISO())}"></div>
-      <div class="campo"><label for="m-top">Tipo Op.</label><input id="m-top" list="m-tops" maxlength="20" value="${esc(d.tipoOp || '')}" placeholder="R, OP o n.º de cheque"><datalist id="m-tops"><option value="R"><option value="OP"><option value="-"></datalist></div>
+      <div class="campo"><label for="m-top-t">Tipo Op.</label>${comboHtml('m-top', d.tipoOp || '', d.tipoOp || '', 'R, OP o n.º de cheque', 20)}</div>
     </div>
-    <div class="campo"><label for="m-det">Detalle</label><input id="m-det" maxlength="160" value="${esc(d.det || '')}" placeholder="Ej. Depósito en efectivo - Paso"></div>
+    <div class="campo"><label for="m-det-t">Detalle</label>${comboHtml('m-det', d.det || '', d.det || '', 'Escribí o elegí una descripción de las que ya se usan')}</div>
     <div class="fila mov-form">
       <div class="campo"><label>Movimiento</label>${segBtns([['ing', 'Ingreso (débito)'], ['egr', 'Egreso (crédito)']], egreso ? 'egr' : 'ing', 'msent')}</div>
       <div class="campo"><label for="m-imp">Importe</label><input id="m-imp" inputmode="decimal" autocomplete="off" value="${esc(imp)}" placeholder="Ej. 1.234,56 o 29465,28*1630"><small class="muted" id="m-imp-v"></small></div>
+      ${x ? '' : `<div class="campo"><label for="m-cuo">Cuotas mensuales</label><input id="m-cuo" inputmode="numeric" maxlength="3" autocomplete="off" placeholder="1"><small class="muted" id="m-cuo-v"></small></div>`}
     </div>
     <div class="campo"><label for="m-nota">Nota</label><input id="m-nota" maxlength="200" value="${esc(d.nota || '')}" placeholder="Opcional"></div>`;
 }
@@ -1123,11 +1128,58 @@ function conectarFormMov(el) {
   $$('[data-msent]', el).forEach(b => b.onclick = () => { $$('[data-msent]', el).forEach(z => z.classList.toggle('on', z === b)); });
   const vi = () => { const r = window.Libro.leerImporte($('#m-imp', el).value); $('#m-imp-v', el).textContent = r && r.formula ? '= ' + m$(r.valor) : ''; };
   $('#m-imp', el).oninput = vi; vi();
+  conectarCombo(el, 'm-cta', () => CUENTAS.map(c => ({ v: c.id, t: c.nombre, s: c.moneda === 'USD' ? 'Dólares' : '' })), { alElegir: (o) => { try { localStorage.setItem('conc_mov_cta', o.v); } catch (er) { /* sin storage */ } vi(); } });
+  conectarCombo(el, 'm-top', () => [{ v: 'R', t: 'R', s: 'Recibo' }, { v: 'OP', t: 'OP', s: 'Orden de pago' }, { v: '-', t: '-', s: 'Entre cuentas' }], { libre: true });
+  conectarCombo(el, 'm-det', () => detallesDe($('#m-cta', el).value), { libre: true, alElegir: (o) => { const b = $(`[data-msent="${o.signo < 0 ? 'egr' : 'ing'}"]`, el); if (b) b.click(); } });
+  if (!fotoGuardada()) fotoArchivo().catch(() => null);
+  const cu = $('#m-cuo', el);
+  if (cu) { const vc = () => { const n = Number(cu.value) || 1, f = $('#m-f', el).value; $('#m-cuo-v', el).textContent = n > 1 && f ? `Hasta el ${fF(sumarMeses(f, n - 1))}` : ''; }; cu.oninput = vc; $('#m-f', el).onchange = vc; }
+}
+// Mismo día de cada mes (si el mes no lo tiene, el último día)
+function sumarMeses(f, n) { const [a, m, d] = f.split('-').map(Number); const t = new Date(Date.UTC(a, m - 1 + n, 1)); const ult = new Date(Date.UTC(t.getUTCFullYear(), t.getUTCMonth() + 1, 0)).getUTCDate(); t.setUTCDate(Math.min(d, ult)); return t.toISOString().slice(0, 10); }
+// Guarda movimientos: se ven al instante y se graban por detrás
+async function agregarMovs(lista, el) {
+  const base = Date.now();
+  const tmps = lista.map((r, i) => ({ id: -(base + i), cuenta: r.cuenta, datos: r.datos, estado: 'pendiente', por: S.user.email, at: new Date().toISOString() }));
+  LB.info.movimientos = [...(LB.info.movimientos || []), ...tmps];
+  toast(lista.length > 1 ? `${ent(lista.length)} cuotas agregadas` : 'Movimiento agregado');
+  vMovimientos(el).then(() => { const d = $('#m-det-t', el); if (d && lista.length === 1 && matchMedia('(hover: hover)').matches) { d.focus(); d.blur(); } });
+  let mal = 0, error = '';
+  for (const t of tmps) {
+    try { const res = await api('/api/movimientos', { method: 'POST', body: { cuenta: t.cuenta, datos: t.datos } }); LB.info.movimientos = LB.info.movimientos.map(m => m.id === t.id ? res.movimiento : m); }
+    catch (e) { mal++; error = e.message; LB.info.movimientos = LB.info.movimientos.filter(m => m.id !== t.id); }
+  }
+  if (mal) toast(lista.length > 1 ? `No se guardaron ${mal} de ${lista.length} cuotas: ${error}` : 'No se guardó: ' + error, true);
+  rapidaGuardar(rapidaClave('/api/libro'), LB.info); pintarContadores();
+  if (location.hash === '#/movimientos' && !ocupadoParaRedibujar()) vMovimientos(el);
+}
+// Cuotas: se revisan (fecha e importe de cada una) antes de guardarlas
+function modalCuotas(r, n, el) {
+  const base = r.datos.det.replace(/[\s-]*\bcuotas?\b\s*\d*\s*(\/\s*\d+)?\s*$/i, '').trim(), mon = monedaCta(r.cuenta), sg = r.datos.imp < 0 ? -1 : 1;
+  const filas = Array.from({ length: n }, (_, i) => ({ f: sumarMeses(r.datos.f, i), det: `${base} cuota ${i + 1}/${n}` }));
+  modal(`<h2 style="margin-bottom:6px">Revisar las cuotas</h2><p class="muted" style="margin:0 0 12px">${esc(base)} · ${esc(nombreCta(r.cuenta))}. Se puede cambiar la fecha y el importe de cada una; si después una cuota viene distinta, se corrige al conciliar.</p>
+    <div class="tabla-wrap tabla-scroll" style="max-height:46vh"><table><thead><tr><th>Cuota</th><th>Fecha</th><th>Importe</th></tr></thead><tbody>${filas.map((q, i) => `<tr><td class="nw"><b>${i + 1}/${n}</b></td><td><input type="date" data-cf="${i}" value="${q.f}"></td><td><input data-ci="${i}" inputmode="decimal" value="${esc(nf.format(Math.abs(r.datos.imp)))}"></td></tr>`).join('')}</tbody></table></div>
+    <div class="acciones" style="justify-content:space-between;margin-top:14px"><span>Total: <b id="cuo-tot"></b></span><span class="acciones"><button class="btn" data-no>Cancelar</button><button class="btn btn-acento" data-si>${ICO.check}Guardar ${ent(n)} cuotas</button></span></div>`, {
+    ancho: true, foco: false,
+    alMontar: (m, cerrar) => {
+      const imps = () => filas.map((_, i) => window.Libro.leerImporte($(`[data-ci="${i}"]`, m).value));
+      const tot = () => { $('#cuo-tot', m).textContent = m$(imps().reduce((a, v) => a + (v ? Math.abs(v.valor) : 0), 0), mon); };
+      $$('[data-ci]', m).forEach(i => { i.oninput = tot; }); tot();
+      $('[data-no]', m).onclick = cerrar;
+      $('[data-si]', m).onclick = () => {
+        const v = imps(), fs = filas.map((_, i) => $(`[data-cf="${i}"]`, m).value);
+        const k = v.findIndex((z, i) => !z || !z.valor || !fs[i]);
+        if (k >= 0) { toast(`Falta la fecha o el importe de la cuota ${k + 1}.`, true); return; }
+        cerrar();
+        agregarMovs(filas.map((q, i) => ({ cuenta: r.cuenta, datos: { ...r.datos, f: fs[i], det: q.det, imp: sg * Math.abs(v[i].valor), formula: v[i].formula ? v[i].formula.replace(/^-/, '') : null } })), el);
+      };
+    },
+  });
 }
 async function vMovimientos(el) {
   const info = LB.info || await cargarLibro();
   const puede = puedeConciliar();
-  const pend = movsPendientes().slice().sort((a, b) => b.datos.f.localeCompare(a.datos.f) || b.id - a.id);
+  const pend = movsPendientes().slice().sort((a, b) => a.datos.f.localeCompare(b.datos.f) || a.id - b.id);
   const hoy = hoyISO();
   if (!info.version) {
     el.innerHTML = `<div class="encabezado"><div><h1>Movimientos</h1><p>Lo que se hace en el banco se carga acá y pasa solo al archivo de tesorería.</p></div></div>
@@ -1148,23 +1200,11 @@ async function vMovimientos(el) {
   if (!puede) return;
   const caja = $('#mov-nuevo', el);
   conectarFormMov(caja);
-  $('#m-cta', caja).onchange = (e) => { try { localStorage.setItem('conc_mov_cta', e.target.value); } catch (er) { /* sin storage */ } };
-  $('#b-mov', caja).onclick = async () => {
+  $('#b-mov', caja).onclick = () => {
     const r = leerFormMov(caja); if (r.error) { toast(r.error, true); return; }
-    // se ve al instante y se guarda por detrás
-    const tmp = { id: -Date.now(), cuenta: r.cuenta, datos: r.datos, estado: 'pendiente', por: S.user.email, at: new Date().toISOString() };
-    LB.info.movimientos = [...(LB.info.movimientos || []), tmp];
-    toast('Movimiento agregado');
-    vMovimientos(el).then(() => { const d = $('#m-det', el); if (d) d.focus(); });
-    try {
-      const res = await api('/api/movimientos', { method: 'POST', body: { cuenta: r.cuenta, datos: r.datos } });
-      LB.info.movimientos = LB.info.movimientos.map(m => m.id === tmp.id ? res.movimiento : m);
-    } catch (e) {
-      LB.info.movimientos = LB.info.movimientos.filter(m => m.id !== tmp.id);
-      toast('No se guardó: ' + e.message, true);
-    }
-    rapidaGuardar(rapidaClave('/api/libro'), LB.info);
-    if (location.hash === '#/movimientos') vMovimientos(el);
+    const n = Number($('#m-cuo', caja).value || 1);
+    if (!Number.isInteger(n) || n < 1 || n > 180) { toast('La cantidad de cuotas tiene que ser un número entre 1 y 180.', true); return; }
+    if (n > 1) modalCuotas(r, n, el); else agregarMovs([r], el);
   };
   $$('[data-mborr]', el).forEach(b => b.onclick = async () => {
     const id = Number(b.dataset.mborr), x = LB.info.movimientos.find(m => m.id === id); if (!x) return;
@@ -1192,6 +1232,226 @@ async function vMovimientos(el) {
       },
     });
   });
+}
+
+// ---------------------------------------------------------------------------
+//  Lista que se puede escribir (cuentas, tipo, detalles): se tipea para filtrar o se elige con el mouse
+// ---------------------------------------------------------------------------
+const comboHtml = (id, valor, texto, ph = '', max = 160) => `<div class="combo" data-combo="${id}"><input type="hidden" id="${id}" value="${esc(valor)}"><input id="${id}-t" class="combo-in" autocomplete="off" role="combobox" aria-expanded="false" maxlength="${max}" value="${esc(texto)}" placeholder="${esc(ph)}"><button type="button" class="combo-ch" tabindex="-1" aria-label="Ver la lista">${ICO.chev}</button><div class="combo-pan" role="listbox" hidden></div></div>`;
+// opciones(): [{ v, t, s }] · libre: vale cualquier texto (si no, vuelve al último elegido)
+function conectarCombo(root, id, opciones, { libre = false, alElegir } = {}) {
+  const caja = $(`[data-combo="${id}"]`, root), val = $('#' + id, caja), inp = $('#' + id + '-t', caja), pan = $('.combo-pan', caja);
+  let elegido = { v: val.value, t: inp.value }, act = -1, vis = [];
+  const cerrar = () => { pan.hidden = true; inp.setAttribute('aria-expanded', 'false'); act = -1; };
+  const marcar = () => { const bs = $$('button', pan); bs.forEach((b, i) => b.classList.toggle('act', i === act)); if (bs[act]) bs[act].scrollIntoView({ block: 'nearest' }); };
+  const abrir = (todo) => {
+    const q = todo ? [] : normal(inp.value).split(/\s+/).filter(Boolean);
+    vis = opciones().filter(o => { const n = normal(o.t); return q.every(p => n.includes(p)); });
+    if (q.length) { const ini = (o) => normal(o.t).split(/[^a-z0-9$]+/).some(w => w.startsWith(q[0])) ? 0 : 1; vis.sort((a, b) => ini(a) - ini(b)); }
+    vis = vis.slice(0, 60);
+    pan.innerHTML = vis.map((o, i) => `<button type="button" role="option" data-i="${i}" class="${o.v === val.value ? 'sel' : ''}"><span>${esc(o.t)}</span>${o.s ? `<small>${esc(o.s)}</small>` : ''}</button>`).join('') || `<p>${libre ? 'No está en la lista: se guarda como lo escribas.' : 'Sin resultados.'}</p>`;
+    pan.hidden = false; inp.setAttribute('aria-expanded', 'true'); act = -1;
+  };
+  const elegir = (o) => { elegido = { v: o.v, t: o.t }; val.value = o.v; inp.value = o.t; cerrar(); if (alElegir) alElegir(o); };
+  inp.onfocus = () => { inp.select(); abrir(true); };
+  inp.onclick = () => { if (pan.hidden) abrir(true); };
+  inp.oninput = () => { if (libre) val.value = inp.value; abrir(false); };
+  inp.onkeydown = (e) => {
+    if (e.key === 'ArrowDown' || e.key === 'ArrowUp') { e.preventDefault(); if (pan.hidden) abrir(true); act = Math.max(0, Math.min(vis.length - 1, act + (e.key === 'ArrowDown' ? 1 : -1))); marcar(); }
+    else if (e.key === 'Enter' && !pan.hidden) { const o = vis[act] || (!libre && vis[0]); if (o) { e.preventDefault(); elegir(o); } else cerrar(); }
+    else if (e.key === 'Escape' && !pan.hidden) { e.stopPropagation(); cerrar(); }
+  };
+  inp.onblur = () => { cerrar(); if (libre) val.value = inp.value.trim(); else inp.value = elegido.t; };
+  $('.combo-ch', caja).onmousedown = (e) => { e.preventDefault(); if (pan.hidden) inp.focus(), abrir(true); else cerrar(); };
+  pan.onmousedown = (e) => { e.preventDefault(); const b = e.target.closest('[data-i]'); if (b) elegir(vis[Number(b.dataset.i)]); };
+}
+
+// ---------------------------------------------------------------------------
+//  Foto del archivo de tesorería: se lee una vez por versión, por detrás, y queda guardada en el equipo
+// ---------------------------------------------------------------------------
+const FT = { v: 0, ctas: null, enCurso: null };
+function fotoGuardada() {
+  const v = LB.info && LB.info.version ? LB.info.version.id : 0;
+  if (!v) return null;
+  if (FT.v === v) return FT.ctas;
+  try { const c = JSON.parse(localStorage.getItem('conc_foto') || 'null'); if (c && c.v === v && c.uid === rapidaClave('foto')) { FT.v = v; FT.ctas = c.ctas; return FT.ctas; } } catch (e) { /* sin storage */ }
+  return null;
+}
+async function fotoArchivo() {
+  if (!LB.info) await cargarLibro();
+  const ya = fotoGuardada(); if (ya) return ya;
+  if (!LB.info || !LB.info.version) return null;
+  const v = LB.info.version.id;
+  if (FT.enCurso && FT.enCurso.v === v) return FT.enCurso.p;
+  const p = (async () => {
+    const bytes = await bytesVersion(v);
+    const ctas = await new Promise((ok, mal) => {
+      const w = new Worker('foto.js?v=1.2.0');
+      w.onmessage = (e) => { w.terminate(); e.data.ok ? ok(e.data.ctas) : mal(new Error(e.data.error)); };
+      w.onerror = () => { w.terminate(); mal(new Error('No se pudo leer el archivo de tesorería.')); };
+      w.postMessage(bytes);
+    });
+    FT.v = v; FT.ctas = ctas;
+    try { localStorage.setItem('conc_foto', JSON.stringify({ v, uid: rapidaClave('foto'), ctas })); } catch (e) { /* sin lugar: se vuelve a leer la próxima vez */ }
+    return ctas;
+  })().finally(() => { FT.enCurso = null; });
+  FT.enCurso = { v, p };
+  return p;
+}
+// Descripciones que ya se usan en la cuenta (de más a menos usada); primero las de la cuenta y después las demás
+function detallesDe(cuenta) {
+  const f = fotoGuardada() || {}, vistos = new Set(), out = [];
+  const poner = (id, propia) => { for (const [det, n, s, tipo] of ((f[id] || {}).dets || [])) { const k = normal(det); if (vistos.has(k)) continue; vistos.add(k); out.push({ v: det, t: det, s: propia ? `${ent(n)} ${n === 1 ? 'vez' : 'veces'}` : nombreCta(id), signo: s, tipo }); } };
+  poner(cuenta, true);
+  CUENTAS.forEach(c => { if (c.id !== cuenta) poner(c.id, false); });
+  return out;
+}
+
+// ---------------------------------------------------------------------------
+//  Proyección por cuenta: último saldo conciliado + lo que está en el archivo + lo cargado en la app
+// ---------------------------------------------------------------------------
+const DIA = ['dom', 'lun', 'mar', 'mié', 'jue', 'vie', 'sáb'];
+const diaTxt = (f) => `${DIA[new Date(f + 'T12:00:00Z').getUTCDay()]} ${fC(f)}`;
+function proyeccion(foto) {
+  const hoy = hoyISO(), out = {};
+  for (const c of CUENTAS) {
+    const x = foto[c.id]; if (!x || x.saldo === null) continue;
+    // si la última semana conciliada termina en la misma fecha, manda el saldo del extracto
+    const k = S.sem && S.sem.semana.hasta === x.marca ? controlSaldo(c.id) : null;
+    const banco = k && k.banco !== undefined && k.banco !== null ? k.banco : x.saldo;
+    const its = x.filas.map(([f, tipo, det, imp]) => ({ f, tipo, det, imp, cheque: !!c.cheques && /^\d{4,}$/.test(tipo) }));
+    for (const m of movsPendientes()) if (m.cuenta === c.id) its.push({ f: m.datos.f, tipo: m.datos.tipoOp || '', det: m.datos.det, imp: m.datos.imp, nuevo: true, cheque: false });
+    for (const [f, nro, benef, imp, venc] of x.cheques) if (!chequeVencido({ f, vencido: !!venc })) its.push({ f: hoy, fCheque: f, tipo: nro, det: benef, imp: -imp, cheque: true, atrasado: true });
+    its.sort((a, b) => a.f.localeCompare(b.f) || (b.imp > 0) - (a.imp > 0));
+    const previo = r2(its.filter(i => i.f < hoy).reduce((a, i) => a + i.imp, 0));
+    out[c.id] = { c, marca: x.marca, banco, previo, saldoHoy: r2(banco + previo), antes: its.filter(i => i.f < hoy), its: its.filter(i => i.f >= hoy) };
+  }
+  return out;
+}
+const saldoAl = (p, f) => r2(p.saldoHoy + p.its.filter(i => i.f <= f).reduce((a, i) => a + i.imp, 0));
+function minimo(p, desde, hasta) {
+  let min = { f: desde, s: saldoAl(p, desde) };
+  for (const f of new Set(p.its.map(i => i.f))) if (f > desde && f <= hasta) { const s = saldoAl(p, f); if (s < min.s) min = { f, s }; }
+  return min;
+}
+async function vProximos(el) {
+  const sumar = window.Motor.sumarDias, hoy = hoyISO();
+  const cab = (acc = '') => `<div class="encabezado"><div><h1>Próximos días</h1><p>Qué entra y qué sale de cada cuenta, día por día, y con cuánto saldo queda. Parte del último saldo conciliado y suma los renglones del archivo de tesorería, los cheques emitidos y los movimientos cargados. No incluye acreditaciones de tarjetas ni ventas futuras.</p></div>${acc}</div>`;
+  let foto = fotoGuardada();
+  if (!foto) {
+    el.innerHTML = cab() + '<div class="panel"><div class="vacio"><span class="cargando"></span> Leyendo el archivo de tesorería…</div></div>';
+    try { foto = await fotoArchivo(); } catch (e) { el.innerHTML = cab() + `<div class="panel"><div class="vacio">${esc(e.message)}</div></div>`; return; }
+    if (location.hash !== '#/proximos') return;
+    if (!foto) { el.innerHTML = cab() + '<div class="panel"><div class="vacio"><span class="grande">Falta el archivo de tesorería</span>Primero hay que importarlo en “Archivo de tesorería”.</div></div>'; return; }
+  }
+  const P = proyeccion(foto), ids = CUENTAS.map(c => c.id).filter(id => P[id]);
+  const corr = S.filtro.proxSem || 0, d0 = sumar(hoy, corr * 7), dias = Array.from({ length: 7 }, (_, i) => sumar(d0, i)), dF = dias[6];
+  const faltan = ids.map(id => ({ id, m: minimo(P[id], d0, dF) })).filter(x => x.m.s < 0);
+  if (!S.filtro.proxCta || !P[S.filtro.proxCta]) S.filtro.proxCta = (faltan[0] || {}).id || ids[0];
+  const sel = S.filtro.proxCta, hor = Number(S.filtro.proxHor || 15);
+  const num = (v, mon) => mon === 'USD' ? new Intl.NumberFormat('es-AR', { maximumFractionDigits: 0 }).format(v).replace('-', '−') : mM(v);
+  const ars = ids.filter(id => P[id].c.moneda === 'ARS');
+  const fila = (id) => { const p = P[id], mon = p.c.moneda, mn = minimo(p, d0, dF);
+    return `<tr class="click ${id === sel ? 'fila-sel' : ''}" data-pcta="${id}" tabindex="0"><td class="nw"><b>${esc(p.c.nombre)}</b></td><td class="num">${num(p.saldoHoy, mon)}</td>
+      ${dias.map(f => { const s = saldoAl(p, f), hay = p.its.some(i => i.f === f); return `<td class="num ${s < 0 ? 'txt-neg' : hay ? '' : 'muted'}">${hay ? '<b>' : ''}${num(s, mon)}${hay ? '</b>' : ''}</td>`; }).join('')}
+      <td class="nw">${mn.s < 0 ? `<span class="badge b-warn">Faltan ${num(-mn.s, mon)} el ${fC(mn.f)}</span>` : '<span class="badge b-ok">Alcanza</span>'}</td></tr>`; };
+  const tot = (f) => ars.reduce((a, id) => a + (f ? saldoAl(P[id], f) : P[id].saldoHoy), 0);
+  const p = P[sel], mon = p.c.moneda, lim = sumar(hoy, hor);
+  // detalle de la cuenta: los cheques del día van juntos (se abren con un clic)
+  const filasDet = []; let acc = p.saldoHoy;
+  if (p.antes.length) filasDet.push({ f: null, det: `Ya cargado desde el ${fC(sumar(p.marca, 1))}, sin conciliar (${ent(p.antes.length)})`, imp: p.previo, s: acc, ver: 'antes' });
+  for (const f of [...new Set(p.its.filter(i => i.f <= lim).map(i => i.f))]) {
+    const g = p.its.filter(i => i.f === f), ch = g.filter(i => i.cheque);
+    for (const i of g.filter(z => !z.cheque)) { acc = r2(acc + i.imp); filasDet.push({ f, det: i.det, tipo: i.tipo, imp: i.imp, s: acc, nuevo: i.nuevo }); }
+    if (ch.length) { const t = r2(ch.reduce((a, i) => a + i.imp, 0)); acc = r2(acc + t); filasDet.push({ f, det: `${ent(ch.length)} ${ch.length === 1 ? 'cheque' : 'cheques'}${ch.some(i => i.atrasado) ? ' (incluye los que ya se podían cobrar)' : ''}`, imp: t, s: acc, ver: f }); }
+  }
+  const ent30 = p.its.filter(i => i.f <= lim && i.imp > 0).reduce((a, i) => a + i.imp, 0), sal30 = p.its.filter(i => i.f <= lim && i.imp < 0).reduce((a, i) => a + i.imp, 0), mn = minimo(p, hoy, lim);
+  el.innerHTML = cab(puedeConciliar() ? `<div class="acciones"><a class="btn btn-acento" href="#/movimientos">${ICO.plus}Cargar movimiento</a></div>` : '') + `
+    <div class="panel" style="margin-bottom:16px"><div class="panel-titulo"><h2>Saldo de cada cuenta al final del día</h2><div class="acciones prox-nav"><span class="ayuda">Pesos en millones · dólares completos</span>
+        <button class="btn btn-chico" id="px-ant" ${corr ? '' : 'disabled'}>Anteriores</button><button class="btn btn-chico" id="px-sig">Siguientes</button></div></div>
+      <div class="tabla-wrap"><table class="tabla-prox"><thead><tr><th>Cuenta</th><th class="num">Hoy al abrir</th>${dias.map(f => `<th class="num">${diaTxt(f)}</th>`).join('')}<th>Fondos</th></tr></thead><tbody>
+      ${ids.map(fila).join('')}
+      <tr class="fila-total"><td class="nw"><b>Total en pesos</b></td><td class="num"><b>${mM(tot())}</b></td>${dias.map(f => `<td class="num ${tot(f) < 0 ? 'txt-neg' : ''}"><b>${mM(tot(f))}</b></td>`).join('')}<td></td></tr></tbody></table></div></div>
+    <div class="panel"><div class="panel-titulo"><h2>${esc(p.c.nombre)}: movimientos que vienen</h2>${segBtns([['7', '7 días'], ['15', '15 días'], ['30', '30 días']], String(hor), 'phor')}</div>
+      <div class="panel-pad prox-res"><span>Último saldo conciliado al ${fF(p.marca)}: <b>${m$(p.banco, mon)}</b></span><span>Entra: <b class="txt-ok">${m0(ent30, mon)}</b></span><span>Sale: <b class="txt-neg">${m0(sal30, mon)}</b></span><span>Punto más bajo: <b class="${mn.s < 0 ? 'txt-neg' : ''}">${m0(mn.s, mon)}</b> el ${fC(mn.f)}</span></div>
+      ${filasDet.length ? `<div class="tabla-wrap"><table class="tabla-parejas"><thead><tr><th>Fecha</th><th>Tipo Op.</th><th>Detalle</th><th class="num">Ingreso</th><th class="num">Egreso</th><th class="num">Saldo</th><th></th></tr></thead><tbody>
+      ${filasDet.map(x => `<tr class="${x.ver ? 'click' : ''}" ${x.ver ? `data-pver="${x.ver}"` : ''}><td class="mono fecha">${x.f ? diaTxt(x.f) : 'Hasta hoy'}</td><td class="mono">${esc(x.tipo || '')}</td><td>${celda(x.det)}</td><td class="num">${x.imp > 0 ? m$(x.imp, mon) : ''}</td><td class="num">${x.imp < 0 ? m$(-x.imp, mon) : ''}</td><td class="num ${x.s < 0 ? 'txt-neg' : ''}"><b>${m$(x.s, mon)}</b></td>
+        <td class="nw">${x.ver ? `<span class="tag">Ver detalle</span>` : x.nuevo ? '<span class="badge b-acc">En la app</span>' : ''}</td></tr>`).join('')}</tbody></table></div>` : `<div class="vacio">No hay movimientos previstos en ${hor} días.</div>`}</div>`;
+  const re = () => vProximos(el);
+  $('#px-ant').onclick = () => { S.filtro.proxSem = Math.max(0, corr - 1); re(); };
+  $('#px-sig').onclick = () => { S.filtro.proxSem = corr + 1; re(); };
+  $$('[data-pcta]', el).forEach(t => { t.onclick = () => { S.filtro.proxCta = t.dataset.pcta; re(); }; t.onkeydown = (e) => { if (e.key === 'Enter') t.onclick(); }; });
+  $$('[data-phor]', el).forEach(b => b.onclick = () => { S.filtro.proxHor = b.dataset.phor; re(); });
+  $$('[data-pver]', el).forEach(t => t.onclick = () => {
+    const v = t.dataset.pver, l = v === 'antes' ? p.antes : p.its.filter(i => i.f === v && i.cheque);
+    modal(`<h2 style="margin-bottom:12px">${esc(p.c.nombre)}: ${v === 'antes' ? 'cargado sin conciliar' : 'cheques del ' + diaTxt(v)}</h2><div class="tabla-wrap tabla-scroll" style="max-height:60vh"><table><thead><tr><th>Fecha</th><th>${v === 'antes' ? 'Tipo Op.' : 'N.º'}</th><th>Detalle</th><th class="num">Importe</th></tr></thead><tbody>${l.map(i => `<tr><td class="mono fecha">${fF(i.fCheque || i.f)}</td><td class="mono">${esc(i.tipo)}</td><td>${celda(i.det)}</td><td class="num">${m$(i.imp, mon)}</td></tr>`).join('')}</tbody></table></div>`, { ancho: true, foco: false });
+  });
+}
+
+// ---------------------------------------------------------------------------
+//  Resumen para el mail: una imagen con lo que se elija mostrar, para pegar o adjuntar
+// ---------------------------------------------------------------------------
+const RES_OPC = [['saldos', 'Saldos por cuenta'], ['fondos', 'Vencimientos de los próximos 7 días'], ['cheques', 'Cheques emitidos y en cartera'], ['dolares', 'Cuentas en dólares']];
+async function vResumen(el) {
+  const cab = `<div class="encabezado"><div><h1>Resumen para el mail</h1><p>Se elige qué mostrar y se descarga o se copia como imagen, para pegarla en el mail de los viernes y sumarle los comentarios.</p></div></div>`;
+  if (!S.sem) { el.innerHTML = cab + '<div class="panel"><div class="vacio"><span class="grande">Todavía no hay una semana conciliada</span>El resumen toma los saldos de la semana elegida.</div></div>'; return; }
+  if (!S.filtro.res) { try { S.filtro.res = JSON.parse(localStorage.getItem('conc_resumen') || 'null'); } catch (e) { /* sin storage */ } if (!S.filtro.res) S.filtro.res = { saldos: true, fondos: true, cheques: true, dolares: true }; }
+  let foto = fotoGuardada();
+  if (!foto) { fotoArchivo().then(f => { if (f && location.hash === '#/resumen') vResumen(el); }).catch(() => null); }
+  const o = S.filtro.res;
+  el.innerHTML = cab + `<div class="panel panel-pad" style="margin-bottom:16px"><div class="res-opc">${RES_OPC.map(([k, t]) => `<label><input type="checkbox" data-res="${k}" ${o[k] ? 'checked' : ''}> ${t}</label>`).join('')}
+      <span class="acciones"><button class="btn" id="res-cop">${ICO.copy}Copiar imagen</button><button class="btn btn-acento" id="res-baj">${ICO.doc}Descargar imagen</button></span></div></div>
+    <div class="panel panel-pad res-vista"><canvas id="res-cv" aria-label="Resumen semanal de bancos"></canvas></div>`;
+  const cv = $('#res-cv');
+  try { await document.fonts.ready; } catch (e) { /* sin fuentes */ }
+  await dibujarResumen(cv, o, foto);
+  $$('[data-res]', el).forEach(i => i.onchange = () => { o[i.dataset.res] = i.checked; try { localStorage.setItem('conc_resumen', JSON.stringify(o)); } catch (e) { /* sin storage */ } dibujarResumen(cv, o, foto); });
+  const blob = () => new Promise(r => cv.toBlob(r, 'image/png'));
+  $('#res-baj').onclick = async () => { const a = document.createElement('a'); a.href = URL.createObjectURL(await blob()); a.download = `Bancos al ${S.sem.semana.hasta.split('-').reverse().join('-')}.png`; a.click(); setTimeout(() => URL.revokeObjectURL(a.href), 4000); toast('Imagen descargada'); };
+  $('#res-cop').onclick = async () => { try { await navigator.clipboard.write([new ClipboardItem({ 'image/png': blob() })]); toast('Imagen copiada: se pega en el mail con Ctrl + V'); } catch (e) { toast('Este navegador no permite copiar imágenes. Usá “Descargar imagen”.', true); } };
+}
+let logoRes = null;
+async function dibujarResumen(cv, o, foto) {
+  if (!logoRes) logoRes = await new Promise(r => { const i = new Image(); i.onload = () => r(i); i.onerror = () => r(null); i.src = 'logo-negro.png'; });
+  const sem = S.sem.semana, g = G() || {}, W = 900, M = 36, ESC = 2;
+  const bloques = [];
+  const saldo = (c) => { const k = controlSaldo(c.id); if (k && k.banco !== undefined && k.banco !== null) return k.banco; const x = foto && foto[c.id]; return x && x.saldo !== null ? x.saldo : null; };
+  const cuentas = (mon) => CUENTAS.filter(c => c.moneda === mon).map(c => [c.nombre, saldo(c)]).filter(x => x[1] !== null);
+  if (o.saldos) { const l = cuentas('ARS'); bloques.push({ t: 'Saldos en pesos', cols: ['Cuenta', 'Saldo'], filas: l.map(([n, s]) => [n, m$(s), s < 0]), total: ['Total', m$(l.reduce((a, x) => a + x[1], 0))] }); }
+  if (o.dolares) { const l = cuentas('USD'); if (l.length) bloques.push({ t: 'Saldos en dólares', cols: ['Cuenta', 'Saldo'], filas: l.map(([n, s]) => [n, m$(s, 'USD'), s < 0]), total: ['Total', m$(l.reduce((a, x) => a + x[1], 0), 'USD')] }); }
+  if (o.fondos && foto) {
+    const P = proyeccion(foto), hoy = hoyISO(), lim = window.Motor.sumarDias(hoy, 7), l = [];
+    for (const p of Object.values(P)) { if (p.c.moneda !== 'ARS') continue; const s = p.its.filter(i => i.f <= lim && i.imp < 0 && !i.cheque && !/franchris/i.test(i.det)); for (const i of s) l.push([i.f, p.c.nombre, i.det, i.imp]); }
+    l.sort((a, b) => a[3] - b[3]); const top = l.slice(0, 8).sort((a, b) => a[0].localeCompare(b[0])), resto = l.slice(8);
+    if (l.length) bloques.push({ t: `Vencimientos del ${fC(hoy)} al ${fC(lim)}`, cols: ['Detalle', 'Importe'], filas: [...top.map(x => [`${fC(x[0])}  ${x[1]} · ${x[2]}`, m$(-x[3])]), ...(resto.length ? [[`Otros ${resto.length}`, m$(-resto.reduce((a, x) => a + x[3], 0))]] : [])], total: ['Total', m$(-l.reduce((a, x) => a + x[3], 0))] });
+  }
+  if (o.cheques) {
+    const pend = (g.cheques?.pendientes || []).filter(c => !chequeVencido(c)), fut = g.cheques?.futuros || [], car = g.cartera || [], sum = (a, k = 'imp') => a.reduce((t, x) => t + x[k], 0);
+    bloques.push({ t: 'Cheques', cols: ['', 'Importe'], filas: [[`Emitidos que ya se pueden cobrar (${pend.length})`, m$(sum(pend))], [`Emitidos a vencer (${fut.length})`, m$(sum(fut))], [`En cartera (${car.length})`, m$(sum(car))]] });
+  }
+  const ALT = 30, alto = bloques.reduce((a, b) => a + 52 + (b.filas.length + (b.total ? 1 : 0)) * ALT, 0) + 124;
+  cv.width = W * ESC; cv.height = alto * ESC; cv.style.aspectRatio = `${W} / ${alto}`;
+  const x = cv.getContext('2d'); x.scale(ESC, ESC);
+  const F = (p, s) => `${p} ${s}px "Instrument Sans", "Helvetica Neue", Arial, sans-serif`;
+  x.fillStyle = '#ffffff'; x.fillRect(0, 0, W, alto);
+  if (logoRes) { const h = 38, w = logoRes.width * h / logoRes.height; x.drawImage(logoRes, M, 28, w, h); }
+  x.textAlign = 'right'; x.fillStyle = '#15140f'; x.font = F(700, 20); x.fillText('Resumen de bancos', W - M, 44);
+  x.fillStyle = '#6c6a62'; x.font = F(500, 14); x.fillText(`Conciliado del ${fF(sem.desde)} al ${fF(sem.hasta)}`, W - M, 66);
+  x.fillStyle = '#4f7a28'; x.fillRect(M, 86, W - 2 * M, 3);
+  let y = 112;
+  const corta = (t, max) => { if (x.measureText(t).width <= max) return t; while (t.length && x.measureText(t + '…').width > max) t = t.slice(0, -1); return t + '…'; };
+  for (const b of bloques) {
+    x.textAlign = 'left'; x.fillStyle = '#15140f'; x.font = F(700, 16); x.fillText(b.t, M, y + 16);
+    y += 28;
+    b.filas.forEach((f, i) => {
+      if (i % 2 === 0) { x.fillStyle = '#f6f5f2'; x.fillRect(M, y, W - 2 * M, ALT); }
+      x.textAlign = 'left'; x.fillStyle = '#1c1b16'; x.font = F(500, 14.5); x.fillText(corta(f[0], W - 2 * M - 230), M + 12, y + 20);
+      x.textAlign = 'right'; x.fillStyle = f[2] ? '#b3261e' : '#1c1b16'; x.font = F(600, 14.5); x.fillText(f[1], W - M - 12, y + 20);
+      y += ALT;
+    });
+    if (b.total) { x.fillStyle = '#ebf2e1'; x.fillRect(M, y, W - 2 * M, ALT); x.fillStyle = '#456b22'; x.font = F(700, 14.5); x.textAlign = 'left'; x.fillText(b.total[0], M + 12, y + 20); x.textAlign = 'right'; x.fillText(b.total[1], W - M - 12, y + 20); y += ALT; }
+    y += 24;
+  }
 }
 
 // ---- Archivo de tesorería: descargar, cerrar la semana, importar, versiones ----
@@ -1336,7 +1596,9 @@ function vCashflow(el) {
   if (!S.sem) return sinSemana(el);
   const g = G(), hoy = hoyISO();
   const saldoHoy = CUENTAS.filter(c => c.moneda === 'ARS').reduce((a, c) => { const k = controlSaldo(c.id); return a + (k && k.banco ? k.banco : 0); }, 0);
-  const comp = (g.compromisos || []).filter(x => x.moneda === 'ARS' && catComp(x.det));
+  const yaCruzado = g.libro ? g.libro.hasta || 0 : 0;
+  const cargados = movsPendientes().filter(m => (m.id < 0 || m.id > yaCruzado) && m.datos.f > S.sem.semana.hasta).map(m => ({ f: m.datos.f, cuenta: m.cuenta, moneda: monedaCta(m.cuenta), det: m.datos.det, imp: m.datos.imp }));
+  const comp = [...(g.compromisos || []), ...cargados].filter(x => x.moneda === 'ARS' && catComp(x.det));
   const pend = (g.cheques?.pendientes || []).filter(c => !chequeVencido(c)), fut = g.cheques?.futuros || [];
   const semanal = (S.filtro.hor || 'semanas') === 'semanas';
   const clave = (f) => {

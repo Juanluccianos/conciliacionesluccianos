@@ -625,7 +625,36 @@ function conciliarSemana(archivos, sem) {
   };
 }
 
-const Motor = { CUENTAS, cuentaPorId, NOMBRE_CAT, CATS_COMEX, leerArchivo, leerExtracto, leerHoja, conciliarCuenta, conciliarSemana, semanaPorDefecto, categoria, renglonDe, num, fecha, sumarDias, diasEntre, cent, r2 };
+// ---------------------------------------------------------------------------
+//  Foto del archivo: último "Saldo ok" de cada cuenta, lo que viene después y las descripciones que se usan.
+//  Alimenta "Próximos días" y la lista de detalles al cargar movimientos.
+// ---------------------------------------------------------------------------
+function fotoLibro(datos) {
+  const wb = XL().read(datos, { type: 'array', cellDates: false });
+  const ctas = {};
+  for (const c of CUENTAS) {
+    const h = leerHoja(wb, c.hoja); if (!h) continue;
+    const mk = h.marcadores.filter(m => m.f && m.saldo !== null).pop() || null;
+    const filas = mk ? h.filas.filter(x => x.r > mk.r) : [];
+    const chq = c.cheques ? (h.bloque || []) : [];
+    const pend = r2(chq.reduce((a, x) => a + x.imp, 0));
+    // descripciones: se agrupan las que solo cambian en números o fechas; queda la más nueva
+    const dets = new Map();
+    for (const x of h.filas) {
+      if (!x.det || x.det.length < 3 || (c.cheques && /^\d{5,}$/.test(x.tipo))) continue;
+      const k = sinAc(x.det).replace(/\d+/g, '#');
+      const d = dets.get(k) || { det: x.det, n: 0, f: '', tipo: '', s: 1 };
+      d.n++; const tope = mk ? sumarDias(mk.f, 31) : '9999'; if (!d.f || (x.f <= tope ? (x.f >= d.f || d.f > tope) : x.f < d.f)) { d.f = x.f; d.det = x.det; d.tipo = x.tipo; d.s = x.imp < 0 ? -1 : 1; }
+      dets.set(k, d);
+    }
+    const lista = [...dets.values()].sort((a, b) => b.n - a.n || b.f.localeCompare(a.f)).slice(0, 250).map(d => [d.det, d.n, d.s, /^\d{5,}$/.test(d.tipo) ? '' : d.tipo]);
+    ctas[c.id] = { marca: mk ? mk.f : null, saldo: mk ? r2(mk.saldo + pend) : null, pend,
+      filas: filas.map(x => [x.f, x.tipo, x.det, x.imp]), cheques: chq.map(x => [x.f, x.nro, x.benef, x.imp, x.vencido ? 1 : 0]), dets: lista };
+  }
+  return ctas;
+}
+
+const Motor = { CUENTAS, fotoLibro, cuentaPorId, NOMBRE_CAT, CATS_COMEX, leerArchivo, leerExtracto, leerHoja, conciliarCuenta, conciliarSemana, semanaPorDefecto, categoria, renglonDe, num, fecha, sumarDias, diasEntre, cent, r2 };
 if (typeof module === 'object' && module.exports) module.exports = Motor;
 else raiz.Motor = Motor;
 })(typeof window !== 'undefined' ? window : globalThis);
