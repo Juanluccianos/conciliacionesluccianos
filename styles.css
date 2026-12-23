@@ -1178,3 +1178,8 @@ tr.fila-cambio td { background: var(--warn-bg); }
 .panel-titulo .seg { margin: 0; }
 @media (max-width: 860px) { .tabla-prox td:nth-child(n+3):nth-child(-n+8) { display: none !important; } .tabla-prox td, #vista .tabla-prox td, .tabla-parejas td { height: auto; white-space: normal; } }
 @media (min-width: 861px) { .tabla-parejas .celda-txt { white-space: normal; max-width: 420px; } .tabla-prox th, #vista .tabla-prox td { padding-left: 7px; padding-right: 7px; } .tabla-prox th { letter-spacing: .2px; } }
+/* Depósitos en efectivo */
+.dep-aviso { display: flex; align-items: center; gap: 10px; } .dep-aviso span:not(.cargando) { flex: 1; }
+.dep-carga { display: flex; align-items: center; justify-content: space-between; gap: 14px; flex-wrap: wrap; }
+.dep-filtros { display: flex; align-items: center; justify-content: space-between; gap: 12px; flex-wrap: wrap; }
+.dep-filtros .seg { margin: 0; } .dep-filtros input { width: min(320px, 100%); }

@@ -312,6 +312,7 @@ function aplicarEdicion(ws, sc, e, inf) {
     ws.getCell(x.r, k.cDeb).value = v > 0 ? v : null;
     ws.getCell(x.r, k.cCred).value = v < 0 ? -v : null;
   }
+  if (e.det) ws.getCell(x.r, k.cD).value = e.det;
   if (e.nota) { const c = ws.getCell(x.r, k.cM); const prev = texto(c); c.value = prev && !RE_MARCA.test(prev) ? prev + ' · ' + e.nota : (RE_MARCA.test(prev) ? prev : e.nota); }
   inf.ediciones++;
 }

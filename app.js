@@ -3,7 +3,7 @@
  *  Vanilla JS, sin build. La lectura de extractos y el cruce los hace motor.js en el navegador;
  *  el Worker conciliaciones-api guarda el resultado de cada semana y las decisiones de las personas.
  *  Rutas por hash: #/inicio, #/extractos, #/revisar, #/cuentas, #/cuenta/ID, #/cheques, #/cobranzas,
- *                  #/movimientos, #/proximos, #/archivo, #/resumen, #/cashflow, #/reglas, #/buscar, #/micuenta
+ *                  #/depositos, #/movimientos, #/proximos, #/archivo, #/resumen, #/cashflow, #/reglas, #/buscar, #/micuenta
  *  El archivo de tesorería vive en la app (libro.js arma el Excel con el formato de siempre).
  *  Misma base visual y de código que Monitoreo BPM / POES y Asientos (marco común de Herramientas).
  * ============================================================================= */
@@ -94,7 +94,7 @@ function redibujoSuave(dibujar) {
 
 /* ---- Pantallas rápidas: todas las pantallas abren al instante con lo último guardado (por persona) y se
    actualizan de fondo. Después de cualquier cambio se borra lo guardado. ---- */
-const RAPIDAS = /^\/api\/(yo|personas|tablero|semana\/\d+|libro)$/;
+const RAPIDAS = /^\/api\/(yo|personas|tablero|semana\/\d+|libro|caja-fuerte\?desde=[\d-]+&hasta=[\d-]+)$/;
 const RAPIDA_FRESCA_MS = 15000;
 const rapidaEnCurso = new Set();
 let rapidaRedibujo = null;
@@ -113,6 +113,7 @@ async function api(path, opts = {}) {
   const k = rapidaClave(path);
   let c = null;
   try { c = JSON.parse(localStorage.getItem(k) || 'null'); } catch (e) { c = null; }
+  if (c && (!c.data || !Object.keys(c.data).length)) c = null;
   if (c && Date.now() - c.at < RAPIDA_FRESCA_MS) return c.data;
   if (!c) { const d = await apiRed(path, opts); rapidaGuardar(k, d); return d; }
   if (!rapidaEnCurso.has(k)) {
@@ -128,7 +129,7 @@ async function api(path, opts = {}) {
   return c.data;
 }
 async function apiRed(path, { method = 'GET', body } = {}) {
-  let res;
+  let res, data;
   for (let intento = 0; ; intento++) {
     try {
       res = await fetch(API + path, {
@@ -137,6 +138,8 @@ async function apiRed(path, { method = 'GET', body } = {}) {
         body: body ? JSON.stringify(body) : undefined,
       });
       if (method === 'GET' && [502, 503, 504].includes(res.status) && intento < 2) throw new TypeError('HTTP ' + res.status);
+      // una respuesta cortada por la mitad no es un dato: se pide de nuevo (nunca se guarda vacía)
+      data = await res.json().catch(() => { if (res.ok) throw new TypeError('Respuesta incompleta'); return {}; });
       break;
     } catch (e) {
       if (!(e instanceof TypeError)) throw e;
@@ -145,7 +148,6 @@ async function apiRed(path, { method = 'GET', body } = {}) {
     }
   }
   if (res.status === 401 && S.token) { salir(); throw new Error('La sesión se cerró. Volvé a entrar desde el portal.'); }
-  const data = await res.json().catch(() => ({}));
   if (!res.ok) throw new Error(data.error || 'HTTP ' + res.status);
   return data;
 }
@@ -427,6 +429,7 @@ const RUTAS = [
   { re: /^#\/cuenta\/([a-z_]+)$/, v: vCuenta, nav: 'cuentas', miga: 'Trabajo / Cuentas / <b>Cuenta</b>' },
   { re: /^#\/cheques$/, v: vCheques, nav: 'cheques', miga: 'Tesorería / <b>Cheques</b>' },
   { re: /^#\/cobranzas$/, v: vCobranzas, nav: 'cobranzas', miga: 'Tesorería / <b>Cobranzas y pagos</b>', recibos: true },
+  { re: /^#\/depositos$/, v: vDepositos, nav: 'depositos', miga: 'Tesorería / <b>Depósitos en efectivo</b>' },
   { re: /^#\/movimientos$/, v: vMovimientos, nav: 'movimientos', miga: 'Tesorería / <b>Movimientos</b>' },
   { re: /^#\/proximos$/, v: vProximos, nav: 'proximos', miga: 'Tesorería / <b>Próximos días</b>' },
   { re: /^#\/resumen$/, v: vResumen, nav: 'resumen', miga: 'Tesorería / <b>Resumen para el mail</b>' },
@@ -473,6 +476,7 @@ function shell(r) {
         <div class="grp-t">Tesorería</div>
         ${it('cheques', 'cheque', 'Cheques')}
         ${it('cobranzas', 'swap', 'Cobranzas y pagos', '<span class="cnt" data-cnt="recibos"></span>')}
+        ${it('depositos', 'bank', 'Depósitos en efectivo')}
         ${it('movimientos', 'plus', 'Movimientos', '<span class="cnt" data-cnt="movs"></span>')}
         ${it('proximos', 'cal', 'Próximos días')}
         ${it('cashflow', 'chart', 'Cashflow')}
@@ -778,6 +782,7 @@ async function conciliar(el, btn) {
     guardarSemanaLocal();
     await cargarTablero(); S.marco = null; router();
     toast('Semana guardada');
+    traerCF(() => { if (location.hash === '#/revisar' && !CF.trayendo) redibujar(); });
   } catch (e) {
     toast('La semana no se guardó: ' + e.message + '. Volvé a conciliar para reintentar.', true);
   }
@@ -796,7 +801,8 @@ function tarjetaRev(it) {
     case 'suma': ayuda = 'Los importes suman exacto. Confirmá que corresponden.'; acciones = `<button class="btn btn-acento" data-ok="${esc(it.id)}">${ICO.check}Confirmar</button><button class="btn" data-renglon="${esc(it.id)}">${ICO.plus}No corresponde: cargar renglón</button>`; break;
     case 'comex': ayuda = `El banco debitó ${m$(Math.abs(it.dif), mon)} más que el renglón. Con la liquidación, abrí la diferencia en comisiones, IVA y percepciones.`; acciones = `<button class="btn btn-acento" data-abrir="${esc(it.id)}">${ICO.doc}Abrir con la liquidación</button>`; break;
     case 'cuota': ayuda = `El banco debitó ${m$(it.banco[0].i, mon)} y el renglón dice ${m$(it.archivo[0].i, mon)}. Al confirmar, el renglón toma el importe del banco y se anota el importe original al lado.`; acciones = `<button class="btn btn-acento" data-ok="${esc(it.id)}">${ICO.check}Confirmar</button>`; break;
-    case 'sin_renglon': ayuda = 'No hay ningún renglón del archivo con este importe. Cargá el detalle para que se sume al archivo.'; acciones = `<button class="btn btn-acento" data-renglon="${esc(it.id)}">${ICO.plus}Cargar renglón</button>`; break;
+    case 'sin_renglon': ayuda = 'No hay ningún renglón del archivo con este importe. Cargá el detalle para que se sume al archivo.'; acciones = `<button class="btn btn-acento" data-renglon="${esc(it.id)}">${ICO.plus}Cargar renglón</button>`;
+      { const dp = cruceDe(it.id); if (dp && identificado(dp)) { ayuda = `Según la caja fuerte de Shares, es de ${dp.local}${dp.egresos.length ? ` (salió el ${fC(dp.egresos[0].f)})` : ''}. Al confirmar se carga como “${detDep(dp)}”.`; acciones = `<button class="btn btn-acento" data-depok="${esc(it.id)}">${ICO.check}Cargar como ${esc(dp.local)}</button><button class="btn" data-renglon="${esc(it.id)}">${ICO.plus}Otro detalle</button>`; } } break;
     case 'sin_banco': ayuda = 'Este renglón del archivo no tiene movimiento en el banco en la semana. Revisá si se cargó con otro importe o si todavía no se debitó.'; acciones = `<button class="btn" data-visto="${esc(it.id)}">${ICO.check}Revisado: queda pendiente</button>`; break;
     case 'cheque': ayuda = 'Está en el listado de cheques emitidos del banco pero no en el archivo de tesorería.'; acciones = `<button class="btn" data-visto="${esc(it.id)}">${ICO.check}Revisado</button>`; break;
   }
@@ -824,6 +830,7 @@ function conectarRev(el) {
   $$('[data-deshacer]', el).forEach(b => b.onclick = () => decidir(b.dataset.deshacer, null, 'Deshecho'));
   $$('[data-renglon]', el).forEach(b => b.onclick = () => cargarRenglon(it(b.dataset.renglon)));
   $$('[data-abrir]', el).forEach(b => b.onclick = () => abrirComex(it(b.dataset.abrir)));
+  $$('[data-depok]', el).forEach(b => b.onclick = () => decidir(b.dataset.depok, { accion: 'renglon', det: detDep(cruceDe(b.dataset.depok)), tipo: '', nota: '' }, 'Renglón cargado'));
 }
 function pedirNota(it) {
   modal(`<h2>Revisado</h2><p class="muted">Dejá una nota para la próxima semana (opcional).</p>
@@ -988,6 +995,140 @@ function vCobranzas(el) {
 }
 
 // ---------------------------------------------------------------------------
+//  Depósitos en efectivo: lo que entró al banco contra lo que salió de la caja fuerte de cada local (Shares)
+// ---------------------------------------------------------------------------
+const CF = { clave: '', datos: null, trayendo: false, aviso: null };
+const claveCF = () => S.sem ? `/api/caja-fuerte?desde=${S.sem.semana.desde}&hasta=${S.sem.semana.hasta}` : '';
+const cfDatos = () => (CF.clave === claveCF() ? CF.datos : null);
+async function cargarCF() {
+  const k = claveCF(); if (!k || esRecibos()) return null;
+  if (CF.clave !== k) { CF.clave = k; CF.datos = null; CF.aviso = null; }
+  if (!CF.datos) { const d = await api(k, { alCambiar: (n) => { if (CF.clave === k && !CF.trayendo) CF.datos = n; } }); if (CF.clave === k) CF.datos = d; }
+  return cfDatos();
+}
+// Pide a Shares lo que falta, de a pocos locales, por detrás
+async function traerCF(alAvanzar) {
+  const k = claveCF();
+  if (!k || CF.trayendo || !puedeConciliar() || S.sem.semana.id < 0) return;
+  if (!(await cargarCF()) || CF.datos.aviso || !CF.datos.faltan) return;
+  CF.trayendo = true; CF.aviso = null;
+  try {
+    while (CF.clave === k && CF.datos.faltan) {
+      const antes = CF.datos.faltan;
+      const d = await apiRed(k.replace('?', '/traer?'), { method: 'POST' });
+      if (CF.clave !== k) break;
+      CF.datos = d; rapidaGuardar(rapidaClave(k), d);
+      if (alAvanzar) alAvanzar();
+      if (d.aviso || d.faltan >= antes) { CF.aviso = d.aviso || 'Shares no respondió por algunos locales. Se puede reintentar.'; break; }
+    }
+  } catch (e) { CF.aviso = e.message; }
+  finally { CF.trayendo = false; if (alAvanzar) alAvanzar(); }
+}
+const RE_DEP_BANCO = /^(DEP\.?\s?EFVO|DEPOSITO EN EFECTIVO|DEPOSITO POR CAJA|DEP\.INTER|EFECTIVO$)/i;
+// Depósitos de la semana: los renglones del archivo y los del banco que todavía no tienen renglón
+function depositosSemana() {
+  const out = [];
+  for (const c of CUENTAS) {
+    if (c.moneda !== 'ARS') continue;
+    const d = ctaDatos(c.id); if (!d) continue;
+    for (const x of (d.copiar?.filas || [])) { const imp = r2((x.deb || 0) - (x.cred || 0)); if (imp > 0 && window.Motor.RE_DEP.test(x.det)) out.push({ id: `${c.id}:r${x.r}`, cuenta: c.id, f: x.f, imp, det: x.det, nombre: window.Motor.nombreDep(x.det) }); }
+    for (const it of (d.revisar || [])) { const b = it.banco[0]; if (it.tipo === 'sin_renglon' && b && b.i > 0 && RE_DEP_BANCO.test(String(b.c).trim())) { const k = dec(it.id)?.datos; out.push({ id: it.id, item: it.id, cuenta: c.id, f: b.f, imp: b.i, det: k?.det || b.c, nombre: k?.det ? window.Motor.nombreDep(k.det) : '' }); } }
+  }
+  return out.sort((a, b) => a.f.localeCompare(b.f) || a.cuenta.localeCompare(b.cuenta) || b.imp - a.imp);
+}
+let cruceMemo = { k: null, v: null };
+function cruceDep() {
+  const cf = cfDatos(); if (!cf || !S.sem) return null;
+  const deps = depositosSemana(), k = JSON.stringify([claveCF(), cf.egresos.length, cf.faltan, deps.map(d => d.id + d.nombre), Object.keys(S.sem.decisiones).filter(x => /^(dep|cf):/.test(x))]);
+  if (cruceMemo.k === k) return cruceMemo.v;
+  const r = window.Motor.cruzarDepositos(deps, cf.egresos, S.sem.semana.desde);
+  const eg = new Map(cf.egresos.map(e => [e.id, e]));
+  const lista = deps.map(d => {
+    const c = r.cruces[d.id], man = dec('dep:' + d.id)?.datos;
+    return { ...d, como: man ? 'manual' : c ? c.como : null, local: man ? man.local : c ? c.local : d.nombre || '', egresos: c ? c.egresos.map(i => eg.get(i)) : [], dif: c?.dif || 0, dudas: r.dudas[d.id] || [], junto: c ? c.junto.length : 1 };
+  });
+  // lo que salió de la caja dentro de la semana y no aparece en el banco (lo más nuevo puede entrar en la próxima)
+  const sobran = r.sobran.filter(e => e.f >= S.sem.semana.desde && e.f <= S.sem.semana.hasta);
+  cruceMemo = { k, v: { lista, sobran } };
+  return cruceMemo.v;
+}
+const cruceDe = (id) => { const c = cruceDep(); return c ? c.lista.find(x => x.id === id) || null : null; };
+const identificado = (x) => !!(x.como && x.local);
+const detDep = (x) => `Deposito en efectivo - ${x.local}`;
+const depSinCargar = () => { const c = cruceDep(); return c ? c.lista.filter(x => x.item && identificado(x) && x.como !== 'diferencia' && !dec(x.item)) : []; };
+// Renglones "Ver Local" que ya se sabe de qué local son: el nombre pasa al archivo al cerrar la semana
+function localesParaArchivo(id) { const c = cruceDep(); return c ? c.lista.filter(x => x.cuenta === id && !x.item && !x.nombre && identificado(x) && /ver local\s*$/i.test(x.det)) : []; }
+const COMO_TXT = { igual: 'Mismo importe', partido: 'Un retiro en varios depósitos', junto: 'Varios retiros en un depósito', diferencia: 'Con diferencia', manual: 'Elegido a mano' };
+async function vDepositos(el) {
+  if (!S.sem) return sinSemana(el);
+  const cab = `<div class="encabezado"><div><h1>Depósitos en efectivo</h1><p>Cada depósito que entró al banco se cruza con lo que salió de la caja fuerte de los locales propios, según Shares: así se sabe de qué local es y si el importe es el mismo.</p></div></div>`;
+  if (!cfDatos()) {
+    el.innerHTML = cab + '<div class="panel"><div class="vacio"><span class="cargando"></span> Buscando los datos de caja fuerte…</div></div>';
+    try { await cargarCF(); } catch (e) { el.innerHTML = cab + `<div class="panel"><div class="vacio">${esc(e.message)}</div></div>`; return; }
+    if (location.hash !== '#/depositos') return;
+  }
+  const cf = cfDatos(); if (!cf) return;
+  const re = () => { if (location.hash === '#/depositos' && !ocupadoParaRedibujar()) vDepositos(el); };
+  if (cf.faltan && !cf.aviso && !CF.aviso && !CF.trayendo) traerCF(re);
+  const { lista, sobran } = cruceDep(), ok = lista.filter(identificado), dif = lista.filter(x => x.como === 'diferencia'), sin = lista.filter(x => !identificado(x));
+  const vis = new Set(Object.keys(S.sem.decisiones).filter(k => k.startsWith('cf:')).map(k => k.slice(3))), sob = sobran.filter(e => !vis.has(e.id));
+  const cargar = depSinCargar(), puede = puedeConciliar() && !S.sem.semana.libro_version, tab = S.tab.dep || 'dep', fil = S.filtro.dep || 'todos', q = normal(S.filtro.depQ || '');
+  const pasa = (x, ...t) => !q || normal(t.join(' ') + ' ' + m$(x.imp) + ' ' + x.imp).includes(q);
+  const filas = (fil === 'sin' ? sin : fil === 'dif' ? dif : lista).filter(x => pasa(x, x.local, x.det, nombreCta(x.cuenta)));
+  const aviso = cf.aviso || CF.aviso;
+  el.innerHTML = cab + `
+    ${cf.faltan || aviso || cf.errores.length ? `<div class="panel panel-pad small dep-aviso" style="margin-bottom:16px">${CF.trayendo ? '<span class="cargando"></span>' : ICO.alert}<span>${CF.trayendo ? `Consultando Shares: ${ent(cf.locales - cf.faltan)} de ${ent(cf.locales)} locales. Se puede seguir trabajando.` : aviso ? esc(aviso) + (cf.faltan ? ` Faltan ${ent(cf.faltan)} de ${ent(cf.locales)} locales.` : '') : cf.faltan ? `Faltan consultar ${ent(cf.faltan)} de ${ent(cf.locales)} locales.` : `Shares no entregó los datos de: ${esc(cf.errores.join(', '))}.`}</span>${!CF.trayendo && cf.faltan && puedeConciliar() ? `<button class="btn btn-chico" id="dep-re">${ICO.refresh}Reintentar</button>` : ''}</div>` : ''}
+    <div class="kpis">
+      ${kpi('Depósitos identificados', `${ent(ok.length)} de ${ent(lista.length)}`, m$(ok.reduce((a, x) => a + x.imp, 0)), { clase: 'pista' })}
+      ${kpi('Sin identificar', ent(sin.length), m$(sin.reduce((a, x) => a + x.imp, 0)), { clase: sin.length ? 'alerta' : 'ok' })}
+      ${kpi('Con diferencia', ent(dif.length), dif.length ? 'El local coincide, el importe no' : 'Todos los importes coinciden')}
+      ${kpi('Salió de la caja y no entró', ent(sob.length), sob.length ? m$(sob.reduce((a, x) => a + x.imp, 0)) : 'Todo llegó al banco', { clase: sob.length ? 'alerta' : 'ok' })}
+    </div>
+    ${puede && cargar.length ? `<div class="panel panel-pad dep-carga" style="margin-bottom:16px"><span><b>${ent(cargar.length)} depósitos del banco todavía no tienen renglón en el archivo</b> y ya se sabe de qué local son.</span><button class="btn btn-acento" id="dep-cargar">${ICO.check}Cargar los ${ent(cargar.length)} renglones</button></div>` : ''}
+    <div class="panel"><div class="tabs"><button type="button" data-tdep="dep" class="${tab === 'dep' ? 'activo' : ''}">Depósitos · ${ent(lista.length)}</button><button type="button" data-tdep="cf" class="${tab === 'cf' ? 'activo' : ''}">Salió y no entró · ${ent(sob.length)}</button></div>
+      <div class="panel-pad dep-filtros">${tab === 'dep' ? segBtns([['todos', 'Todos'], ['sin', 'Sin identificar', sin.length], ['dif', 'Con diferencia', dif.length]], fil, 'fdep') : '<span class="muted small">Retiros para depositar de esta semana que no aparecen en ningún banco. Los últimos pueden entrar la semana que viene.</span>'}<input type="search" id="dep-q" placeholder="Buscar por local, cuenta o importe" value="${esc(S.filtro.depQ || '')}"></div>
+      ${tab === 'dep' ? (filas.length ? `<div class="tabla-wrap"><table class="tabla-parejas"><thead><tr><th>Fecha</th><th>Cuenta</th><th>Local</th><th class="num">Depósito</th><th class="num">Caja fuerte</th><th>Salió</th><th>Resultado</th>${puede ? '<th></th>' : ''}</tr></thead><tbody>${filas.map(x => {
+        const tot = x.egresos.reduce((a, e) => a + e.imp, 0);
+        return `<tr><td class="mono fecha">${fF(x.f)}</td><td class="nw">${esc(nombreCta(x.cuenta))}</td><td>${x.local ? `<b>${celda(x.local)}</b>` : `<span class="muted">${x.dudas.length ? celda('Puede ser: ' + x.dudas.join(' o ')) : 'Sin identificar'}</span>`}</td><td class="num">${m$(x.imp)}</td><td class="num ${x.como === 'diferencia' ? 'txt-neg' : ''}">${x.egresos.length ? m$(tot) : ''}</td><td class="mono">${x.egresos.length ? fC(x.egresos[0].f) : ''}</td>
+          <td>${x.como === 'diferencia' ? `<span class="badge b-warn">${x.dif > 0 ? 'Sobran' : 'Faltan'} ${m0(Math.abs(x.dif))}</span>` : x.como ? `<span class="badge b-ok" title="${COMO_TXT[x.como]}">${x.como === 'partido' ? `En ${x.junto} depósitos` : x.como === 'junto' ? `${x.egresos.length} retiros` : x.como === 'manual' ? 'A mano' : 'Coincide'}</span>` : x.local ? '<span class="badge b-aviso">Sin caja fuerte</span>' : '<span class="badge b-warn">Falta el local</span>'}</td>
+          ${puede ? `<td class="num">${x.como === 'manual' ? `<button class="btn btn-ghost btn-chico" data-dquitar="${esc(x.id)}">${ICO.x}Deshacer</button>` : !x.como && !x.nombre ? `<button class="btn btn-chico" data-dlocal="${esc(x.id)}">${ICO.check}Elegir local</button>` : ''}</td>` : ''}</tr>`; }).join('')}</tbody></table></div>` : '<div class="vacio">No hay depósitos para mostrar.</div>')
+      : (sob.filter(e => pasa(e, e.local, e.det)).length ? `<div class="tabla-wrap"><table class="tabla-parejas"><thead><tr><th>Fecha</th><th>Local</th><th>Detalle en Shares</th><th class="num">Importe</th>${puede ? '<th></th>' : ''}</tr></thead><tbody>${sob.filter(e => pasa(e, e.local, e.det)).map(e => `<tr><td class="mono fecha">${fF(e.f)}</td><td class="nw"><b>${esc(e.local)}</b></td><td>${celda(e.det)}</td><td class="num">${m$(e.imp)}</td>${puede ? `<td class="num"><button class="btn btn-chico" data-dvisto="${esc(e.id)}">${ICO.check}Revisado</button></td>` : ''}</tr>`).join('')}</tbody></table></div>` : '<div class="vacio"><span class="grande">Todo llegó al banco</span>No hay retiros para depositar sin su depósito.</div>')}</div>`;
+  const rd = $('#dep-re'); if (rd) rd.onclick = () => { CF.aviso = null; CF.datos.aviso = null; traerCF(re); vDepositos(el); };
+  $$('[data-tdep]', el).forEach(b => b.onclick = () => { S.tab.dep = b.dataset.tdep; vDepositos(el); });
+  $$('[data-fdep]', el).forEach(b => b.onclick = () => { S.filtro.dep = b.dataset.fdep; vDepositos(el); });
+  const iq = $('#dep-q'); iq.oninput = () => { S.filtro.depQ = iq.value; const p = iq.selectionStart; vDepositos(el).then(() => { const n = $('#dep-q'); n.focus(); n.setSelectionRange(p, p); }); };
+  $$('[data-dquitar]', el).forEach(b => b.onclick = () => decidir('dep:' + b.dataset.dquitar, null, 'Deshecho'));
+  $$('[data-dvisto]', el).forEach(b => b.onclick = () => decidir('cf:' + b.dataset.dvisto, { visto: true }, 'Revisado'));
+  $$('[data-dlocal]', el).forEach(b => b.onclick = () => elegirLocal(lista.find(x => x.id === b.dataset.dlocal)));
+  const bc = $('#dep-cargar'); if (bc) bc.onclick = () => cargarDepositos(cargar);
+}
+function elegirLocal(x) {
+  const nombres = (cfDatos()?.nombres || []);
+  modal(`<h2 style="margin-bottom:6px">¿De qué local es?</h2><p class="muted" style="margin:0 0 12px">${esc(nombreCta(x.cuenta))} · ${fF(x.f)} · <b>${m$(x.imp)}</b>${x.dudas.length ? `. Con ese importe salió plata de: ${esc(x.dudas.join(', '))}.` : ''}</p>
+    <div class="campo"><label for="d-loc-t">Local</label>${comboHtml('d-loc', '', '', 'Escribí o elegí', 60)}</div>
+    <div class="acciones" style="justify-content:flex-end;margin-top:120px"><button class="btn" data-no>Cancelar</button><button class="btn btn-acento" data-si>${ICO.check}Guardar</button></div>`, {
+    foco: false,
+    alMontar: (m, cerrar) => {
+      conectarCombo(m, 'd-loc', () => [...x.dudas.map(n => ({ v: n, t: n, s: 'Mismo importe' })), ...nombres.filter(n => !x.dudas.includes(n)).map(n => ({ v: n, t: n }))], { libre: true });
+      $('[data-no]', m).onclick = cerrar;
+      $('[data-si]', m).onclick = () => { let l = $('#d-loc', m).value.trim(); const par = nombres.filter(n => normal(n).includes(normal(l))), igual = nombres.find(n => normal(n) === normal(l)); if (igual) l = igual; else if (l && par.length === 1) l = par[0]; else if (l && par.length) { toast('Hay más de un local con ese nombre: elegí uno de la lista.', true); return; } if (l.length < 2) { toast('Elegí el local.', true); return; } cerrar(); decidir('dep:' + x.id, { local: l }, 'Local guardado'); };
+    },
+  });
+}
+// Carga de una vez los renglones de los depósitos identificados: se ve al instante y se guarda por detrás
+async function cargarDepositos(l) {
+  const sem = S.sem, at = new Date().toISOString(), cambios = l.map(x => [x.item, { accion: 'renglon', det: detDep(x), tipo: '', nota: '' }]);
+  for (const [k, datos] of cambios) sem.decisiones[k] = { datos, por: S.user.email, at };
+  guardarSemanaLocal(); toast(`${ent(l.length)} renglones cargados`); redibujar();
+  let mal = 0, msg = '';
+  for (const [item, datos] of cambios) {
+    try { await api(`/api/semana/${sem.semana.id}/decision`, { method: 'POST', body: { item, datos } }); }
+    catch (e) { mal++; msg = e.message; delete sem.decisiones[item]; }
+  }
+  if (S.sem === sem) { guardarSemanaLocal(); if (mal) { toast(`No se guardaron ${mal} renglones: ${msg}`, true); redibujar(); } }
+}
+
+// ---------------------------------------------------------------------------
 //  Archivo de tesorería: vive en la app. Se arma desde la última versión guardada
 //  + los movimientos cargados + lo que agrega cada semana cerrada (libro.js + ExcelJS).
 // ---------------------------------------------------------------------------
@@ -1084,6 +1225,7 @@ function cambiosCierre() {
     const aj = ajustesCuenta(c.id);
     const hoja = c.hoja, x = { id: c.id, nuevos: 0, correcciones: 0, terminos: 0, cheques: null };
     for (const n of aj.nuevos) { out.push({ tipo: 'alta', hoja, f: n.f, tipoOp: n.tipo || '', det: n.det, imp: n.imp, nota: n.nota || '' }); x.nuevos++; }
+    for (const dl of localesParaArchivo(c.id)) { out.push({ tipo: 'edicion', hoja, buscar: { f: dl.f, det: dl.det, imp: dl.imp }, det: detDep(dl) }); x.locales = (x.locales || 0) + 1; }
     for (const ch of aj.cambios) { out.push({ tipo: 'edicion', hoja, buscar: { f: ch.f, det: ch.det, imp: ch.antes }, imp: ch.ahora, nota: `Importe original ${m$(ch.antes).replace('−', '')}` }); x.correcciones++; }
     for (const r of dc.resumen) if (r.tDeb || r.tCred) { out.push({ tipo: 'resumen', hoja, mes: r.mes, det: r.det, deb: r.tDeb, cred: r.tCred }); x.terminos++; }
     out.push({ tipo: 'marcador', hoja, f: hasta });
@@ -1286,7 +1428,7 @@ async function fotoArchivo() {
   const p = (async () => {
     const bytes = await bytesVersion(v);
     const ctas = await new Promise((ok, mal) => {
-      const w = new Worker('foto.js?v=1.2.0');
+      const w = new Worker('foto.js?v=1.3.0');
       w.onmessage = (e) => { w.terminate(); e.data.ok ? ok(e.data.ctas) : mal(new Error(e.data.error)); };
       w.onerror = () => { w.terminate(); mal(new Error('No se pudo leer el archivo de tesorería.')); };
       w.postMessage(bytes);
@@ -1542,7 +1684,9 @@ async function cerrarSemana(el) {
   const sem = S.sem.semana, lib = G().libro;
   const info = await refrescarLibro().catch(() => LB.info);
   if (!info.version || info.version.id !== lib.version) { toast('El archivo de tesorería cambió desde que se concilió esta semana. Volvé a conciliarla y cerrala de nuevo.', true); return; }
+  await cargarCF().catch(() => null);
   const { cambios, detalle } = cambiosCierre();
+  const nLoc = detalle.reduce((a, x) => a + (x.locales || 0), 0);
   const pendRev = todosRevisar().filter(it => !resuelto(it)).length;
   const conDif = CUENTAS.filter(c => estadoCta(c.id) === 'dif').map(c => c.nombre);
   const sinExt = CUENTAS.filter(c => { const d = ctaDatos(c.id); return !d || d.sinExtracto; }).map(c => c.nombre);
@@ -1554,7 +1698,7 @@ async function cerrarSemana(el) {
     sinExt.length ? `Sin extracto (no se marca el “Saldo ok”): ${sinExt.join(', ')}.` : '',
   ].filter(Boolean);
   modal(`<h2 style="margin-bottom:6px">Cerrar la semana del ${fC(sem.desde)} al ${fC(sem.hasta)}</h2>
-    <p class="muted" style="margin:0 0 12px">Pasa al archivo de tesorería: ${nMov ? `${ent(nMov)} movimientos cargados, ` : ''}lo resuelto en la conciliación y el “Saldo ok al ${fF(sem.hasta)}” de cada cuenta.</p>
+    <p class="muted" style="margin:0 0 12px">Pasa al archivo de tesorería: ${nMov ? `${ent(nMov)} movimientos cargados, ` : ''}lo resuelto en la conciliación${nLoc ? `, el nombre del local en ${ent(nLoc)} depósitos que decían “Ver Local”` : ''} y el “Saldo ok al ${fF(sem.hasta)}” de cada cuenta.</p>
     <div class="tabla-wrap tabla-scroll" style="max-height:40vh"><table><thead><tr><th>Cuenta</th><th class="num">Renglones nuevos</th><th class="num">Renglones del mes</th><th class="num">Importes corregidos</th><th class="num">Cheques pendientes</th></tr></thead><tbody>${filas}</tbody></table></div>
     ${avisos.length ? `<div class="aviso-borrador panel-pad small" style="margin-top:12px">${ICO.alert}<span>${avisos.map(esc).join('<br>')}</span></div>` : ''}
     <div class="acciones" style="justify-content:flex-end;margin-top:14px"><button class="btn" data-no>Cancelar</button><button class="btn btn-acento" data-si>${ICO.lock}Cerrar la semana</button></div>`, {

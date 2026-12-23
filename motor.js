@@ -401,14 +401,18 @@ function conciliarCuenta(cta, ext, hoja, sem) {
     }
     pend = resto;
   }
-  // 3) importe exacto, fecha más cercana
-  let resto = [];
-  for (const m of pend) {
-    const c = filas.filter(x => !x.usada && cent(x.imp) === cent(m.i) && Math.abs(diasEntre(x.f, m.f)) <= 5);
-    if (c.length) { c.sort((a, b) => Math.abs(diasEntre(a.f, m.f)) - Math.abs(diasEntre(b.f, m.f))); par(m, usar(c[0]), 'importe'); }
-    else resto.push(m);
+  // 3) importe exacto: primero los de la misma fecha y después la fecha más cercana
+  for (const tope of [0, 5]) {
+    const resto = [];
+    for (const m of pend) {
+      // un depósito en efectivo no puede ser un renglón de la semana anterior: ese ya tuvo su propio depósito
+      const c = filas.filter(x => !x.usada && cent(x.imp) === cent(m.i) && Math.abs(diasEntre(x.f, m.f)) <= tope && !(m.i > 0 && x.f < desde && RE_DEP.test(x.det)));
+      if (c.length) { c.sort((a, b) => Math.abs(diasEntre(a.f, m.f)) - Math.abs(diasEntre(b.f, m.f))); par(m, usar(c[0]), 'importe'); }
+      else resto.push(m);
+    }
+    pend = resto;
   }
-  pend = resto;
+  let resto = [];
   // 4) Mercado Pago: el impuesto de 0,6 % viene incluido en el pago
   const extraImp = [];
   if (cta.id === 'mp') {
@@ -626,6 +630,70 @@ function conciliarSemana(archivos, sem) {
 }
 
 // ---------------------------------------------------------------------------
+//  Depósitos en efectivo contra lo que salió de la caja fuerte de cada local (Shares)
+//  deps: [{ id, f, imp, nombre? }] (nombre: el local escrito en el archivo) · egs: [{ id, local, f, imp, det }]
+//  Orden: importe igual → un egreso depositado en 2 o 3 veces → varios egresos en un depósito → mismo local con diferencia.
+//  Si hay más de un candidato igual de bueno, no se elige: queda para mirar.
+// ---------------------------------------------------------------------------
+const RE_DEP = /^DEP[OÓ]SITO.*EFECTIVO|^DEP\.? ?EFECT/i;
+const RE_COMUN = /^(DEL?|LAS?|LOS|EL|AV|MDP|CBA|MZA|SHOPPING|PASEO|LOCAL|VER|NUEVOCENTRO|ISLA|I{1,3})$/;
+const palabras = (t) => sinAc(t).split(/[^A-Z0-9]+/).filter(w => w && !RE_COMUN.test(w));
+function mismoLocal(a, b) { const A = palabras(a), B = palabras(b); if (!A.length || !B.length) return false; return A.every(w => B.includes(w)) || B.every(w => A.includes(w)); }
+const nombreDep = (det) => { const m = String(det || '').match(/efect(?:ivo|\.)?\s*[-–]?\s*(.*)$/i); const n = m ? m[1].trim() : ''; return /^ver local$/i.test(n) ? '' : n; };
+function cruzarDepositos(deps, egs, desde = '') {
+  const D = deps.map(d => ({ ...d, c: cent(d.imp) })), E = egs.map(e => ({ ...e, c: cent(e.imp) }));
+  const out = new Map(), usado = new Set();
+  // primero lo que salió dentro de la semana; lo anterior pudo haberse depositado antes, así que va al final
+  let piso = desde;
+  // el egreso se registra hasta 4 días antes del depósito o hasta 2 después (a veces se anota tarde)
+  const dist = (d, e) => { const n = diasEntre(e.f, d.f); return n >= 0 ? n : -n * 1.5; };
+  const enVentana = (d, e) => { const n = diasEntre(e.f, d.f); return n <= 4 && n >= -2; };
+  const libreD = () => D.filter(d => !out.has(d.id)), libreE = () => E.filter(e => !usado.has(e.id) && e.f >= piso);
+  const poner = (ds, es, como, extra = {}) => { for (const d of ds) out.set(d.id, { como, local: es[0].local, egresos: es.map(e => e.id), junto: ds.map(z => z.id), ...extra }); es.forEach(e => usado.add(e.id)); };
+  const mejor = (cands) => { cands.sort((a, b) => a.p - b.p); return cands.length && (cands.length === 1 || cands[0].p < cands[1].p || cands[0].e.local === cands[1].e.local) ? cands[0] : null; };
+  // combinaciones de 2 o 3 que suman exacto
+  const combos = (xs, obj) => { const r = []; for (let i = 0; i < xs.length; i++) for (let j = i + 1; j < xs.length; j++) { const s = xs[i].c + xs[j].c; if (s === obj) r.push([xs[i], xs[j]]); else if (s < obj) for (let k = j + 1; k < xs.length; k++) if (s + xs[k].c === obj) r.push([xs[i], xs[j], xs[k]]); } return r; };
+  const claveC = (ds) => ds.map(z => z.c).sort().join('+');
+  for (const minimo of desde ? [desde, ''] : ['']) {
+  piso = minimo;
+  // 1) mismo importe; primero los que tienen el local escrito
+  for (const conNombre of [true, false]) for (let vuelta = 0, hubo = true; hubo && vuelta < 5; vuelta++) {
+    hubo = false;
+    for (const d of libreD()) {
+      if (!!d.nombre !== conNombre) continue;
+      const m = mejor(libreE().filter(e => e.c === d.c && enVentana(d, e) && (!d.nombre || mismoLocal(d.nombre, e.local))).map(e => ({ e, p: dist(d, e) })));
+      if (m) { poner([d], [m.e], 'igual'); hubo = true; }
+    }
+  }
+  for (const e of libreE().sort((a, b) => b.c - a.c)) {
+    // 2) un egreso en varios depósitos de la misma cuenta y el mismo día
+    const g = new Map(); for (const d of libreD()) if (enVentana(d, e) && (!d.nombre || mismoLocal(d.nombre, e.local))) { const k = d.cuenta + '|' + d.f; if (!g.has(k)) g.set(k, []); g.get(k).push(d); }
+    let cs = [...g.values()].flatMap(xs => combos(xs, e.c));
+    if (cs.some(c => c.length === 2)) cs = cs.filter(c => c.length === 2);
+    const dif = new Set(cs.map(claveC));
+    if (dif.size === 1) poner(cs[0], [e], 'partido');
+    else if (dif.size > 1) e.dudas = cs.length;
+  }
+  for (const d of libreD()) {
+    // 3) varios egresos del mismo local en un depósito
+    const g = new Map(); for (const e of libreE()) if (enVentana(d, e) && (!d.nombre || mismoLocal(d.nombre, e.local))) { if (!g.has(e.local)) g.set(e.local, []); g.get(e.local).push(e); }
+    const cs = [...g.values()].flatMap(xs => combos(xs, d.c));
+    if (cs.length === 1) poner([d], cs[0], 'junto');
+  }
+  }
+  for (const d of libreD()) {
+    // 4) el local está escrito pero el importe no es el mismo
+    if (!d.nombre) continue;
+    const m = mejor(libreE().filter(e => enVentana(d, e) && mismoLocal(d.nombre, e.local) && Math.abs(e.c - d.c) <= Math.max(d.c, e.c) * 0.15).map(e => ({ e, p: Math.abs(e.c - d.c) })));
+    if (m) poner([d], [m.e], 'diferencia', { dif: r2((d.c - m.e.c) / 100) });
+  }
+  // candidatos para los que quedaron sin definir
+  const dudas = {};
+  for (const d of libreD()) { const cs = libreE().filter(e => e.c === d.c && enVentana(d, e)); if (cs.length) dudas[d.id] = [...new Set(cs.map(e => e.local))]; }
+  return { cruces: Object.fromEntries(out), dudas, sobran: libreE().map(({ c, ...e }) => e) };
+}
+
+// ---------------------------------------------------------------------------
 //  Foto del archivo: último "Saldo ok" de cada cuenta, lo que viene después y las descripciones que se usan.
 //  Alimenta "Próximos días" y la lista de detalles al cargar movimientos.
 // ---------------------------------------------------------------------------
@@ -654,7 +722,7 @@ function fotoLibro(datos) {
   return ctas;
 }
 
-const Motor = { CUENTAS, fotoLibro, cuentaPorId, NOMBRE_CAT, CATS_COMEX, leerArchivo, leerExtracto, leerHoja, conciliarCuenta, conciliarSemana, semanaPorDefecto, categoria, renglonDe, num, fecha, sumarDias, diasEntre, cent, r2 };
+const Motor = { CUENTAS, fotoLibro, cruzarDepositos, nombreDep, RE_DEP, cuentaPorId, NOMBRE_CAT, CATS_COMEX, leerArchivo, leerExtracto, leerHoja, conciliarCuenta, conciliarSemana, semanaPorDefecto, categoria, renglonDe, num, fecha, sumarDias, diasEntre, cent, r2 };
 if (typeof module === 'object' && module.exports) module.exports = Motor;
 else raiz.Motor = Motor;
 })(typeof window !== 'undefined' ? window : globalThis);
