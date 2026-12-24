@@ -73,6 +73,7 @@ function toast(msg, error = false) {
    en el mismo lugar del scroll). Si la persona está escribiendo o tiene una ventana abierta, espera a que termine. */
 let redibujoPendiente = null;
 function ocupadoParaRedibujar() {
+  if (document.getElementById('cal-pop')) return true; // calendario abierto
   const a = document.activeElement;
   if (a && a.matches && a.matches('input, textarea, select, [contenteditable="true"]')) return true;
   return [...document.querySelectorAll('dialog[open], .modal-bg:not(.hidden), .modal.abierto, .hoja.abierta, .overlay.abierto, [aria-modal="true"]')]
@@ -695,8 +696,8 @@ async function vExtractos(el) {
     ${cerrada ? `<div class="panel panel-pad aviso-borrador" style="margin-bottom:16px">${ICO.lock}<span>La semana del ${fF(sub.desde)} al ${fF(sub.hasta)} <b>ya está cerrada</b>: lo conciliado ya está en el archivo de tesorería. Elegí otras fechas.</span></div>` : ''}
     <div class="panel panel-pad" style="margin-bottom:16px">
       <div class="fila" style="align-items:end;margin-bottom:14px">
-        <div class="campo"><label for="s-desde">Desde (viernes)</label><input type="date" id="s-desde" value="${sub.desde}"></div>
-        <div class="campo"><label for="s-hasta">Hasta (jueves)</label><input type="date" id="s-hasta" value="${sub.hasta}"></div>
+        <div class="campo"><label for="s-desde">Desde (viernes)</label><input type="date" id="s-desde" required value="${sub.desde}"></div>
+        <div class="campo"><label for="s-hasta">Hasta (jueves)</label><input type="date" id="s-hasta" required value="${sub.hasta}"></div>
       </div>
       <label class="drop" id="drop" tabindex="0">${ICO.upload}<span>Arrastrá los archivos acá o tocá para elegirlos</span><small class="muted">.xls, .xlsx, .csv, .pdf o .tif · extractos, archivo de tesorería, órdenes de pago, recibos, cheques en cartera y cheques emitidos</small><input type="file" id="f-arch" multiple hidden></label>
     </div>
@@ -706,8 +707,22 @@ async function vExtractos(el) {
         ${libro ? `<div class="muted" style="margin-top:6px">Archivo de tesorería: el de la app${movsPendientes().length ? `, con ${ent(movsPendientes().length)} movimientos cargados` : ''}.</div>` : ''}</div></div>
       <div class="acciones" style="justify-content:flex-end"><button class="btn btn-acento btn-grande" id="b-conciliar" ${(libro || tiene('archivo')) && !cerrada && sub.archivos.some(a => a.tipo === 'banco' && a.cuenta) ? '' : 'disabled'}>${ICO.swap}Conciliar la semana</button></div>` : ''}
     <div id="res-conc"></div>`;
-  $('#s-desde').onchange = (e) => { sub.desde = e.target.value; vExtractos(el); };
-  $('#s-hasta').onchange = (e) => { sub.hasta = e.target.value; vExtractos(el); };
+  // La pantalla se redibuja solo si cambia un aviso y cuando se terminó de escribir (si no, se pierde el cursor a mitad de la fecha)
+  const avisos = () => JSON.stringify([!!(S.tablero?.semanas || []).find(s => s.desde === sub.desde && s.hasta === sub.hasta && s.estado === 'cerrada'), faltantes(sub, libro)]);
+  const antes = avisos();
+  const alElegir = (k) => (e) => {
+    const v = e.target.value; if (!/^20\d\d-\d\d-\d\d$/.test(v)) return;
+    sub[k] = v; clearTimeout(S.tFecha);
+    S.tFecha = setTimeout(() => {
+      if (location.hash !== '#/extractos' || !$('#s-desde')) return;
+      // si la semana quedó al revés, el final pasa a ser el jueves siguiente (o ayer, si todavía no llegó)
+      if (k === 'desde' && sub.hasta < sub.desde) { const fin = window.Motor.sumarDias(sub.desde, 6), ayer = window.Motor.sumarDias(hoyISO(), -1); sub.hasta = fin <= ayer ? fin : ayer < sub.desde ? sub.desde : ayer; $('#s-hasta').value = sub.hasta; }
+      if ($('#cal-pop') || avisos() === antes) return;
+      const id = document.activeElement && document.activeElement.id; vExtractos(el); if (id && $('#' + id)) $('#' + id).focus();
+    }, v && e.isTrusted ? 900 : 0);
+  };
+  $('#s-desde').onchange = alElegir('desde');
+  $('#s-hasta').onchange = alElegir('hasta');
   const drop = $('#drop'), inp = $('#f-arch');
   drop.onclick = (e) => { if (e.target !== inp) inp.click(); };
   drop.onkeydown = (e) => { if (e.key === 'Enter' || e.key === ' ') { e.preventDefault(); inp.click(); } };
@@ -1129,6 +1144,57 @@ async function cargarDepositos(l) {
 }
 
 // ---------------------------------------------------------------------------
+//  Calendario propio para los campos de fecha (el del navegador no respeta la letra ni los colores del sistema).
+//  En la compu reemplaza al nativo; en el celular se deja el del teléfono, que es más cómodo.
+// ---------------------------------------------------------------------------
+const CAL_MESES = ['enero', 'febrero', 'marzo', 'abril', 'mayo', 'junio', 'julio', 'agosto', 'septiembre', 'octubre', 'noviembre', 'diciembre'];
+function cerrarCalendario() { $('#cal-pop')?.remove(); document.removeEventListener('mousedown', calFuera, true); window.removeEventListener('scroll', cerrarCalendario, true); window.removeEventListener('resize', cerrarCalendario); }
+function calFuera(e) { if (!e.target.closest('#cal-pop') && !e.target.closest('input[type="date"]')) cerrarCalendario(); }
+function abrirCalendario(inp) {
+  cerrarCalendario();
+  const hoy = new Date().toLocaleDateString('sv-SE');
+  const sel = /^\d{4}-\d{2}-\d{2}$/.test(inp.value) ? inp.value : '';
+  let ver = new Date((sel || hoy).slice(0, 7) + '-01T12:00:00');
+  const pop = document.createElement('div');
+  pop.id = 'cal-pop'; pop.className = 'cal-pop'; pop.setAttribute('role', 'dialog'); pop.setAttribute('aria-label', 'Elegir fecha');
+  document.body.appendChild(pop);
+  const fuera = (iso) => (inp.min && iso < inp.min) || (inp.max && iso > inp.max);
+  const elegir = (iso) => { inp.value = iso; inp.dispatchEvent(new Event('input', { bubbles: true })); inp.dispatchEvent(new Event('change', { bubbles: true })); cerrarCalendario(); inp.focus(); };
+  const pintar = () => {
+    const y = ver.getFullYear(), m = ver.getMonth();
+    const ini = new Date(y, m, 1, 12), corr = (ini.getDay() + 6) % 7;   // la semana empieza el lunes
+    const dias = [];
+    for (let i = 0; i < 42; i++) { const d = new Date(y, m, 1 - corr + i, 12); dias.push(d); }
+    pop.innerHTML = `<div class="cal-cab"><button type="button" class="cal-nav" data-n="-1" aria-label="Mes anterior">‹</button><b>${CAL_MESES[m]} ${y}</b><button type="button" class="cal-nav" data-n="1" aria-label="Mes siguiente">›</button></div>
+      <div class="cal-sem">${['lu', 'ma', 'mi', 'ju', 'vi', 'sá', 'do'].map(d => `<span>${d}</span>`).join('')}</div>
+      <div class="cal-dias">${dias.map(d => { const iso = d.toLocaleDateString('sv-SE'); return `<button type="button" data-d="${iso}" class="${d.getMonth() !== m ? 'otro' : ''} ${iso === hoy ? 'hoy' : ''} ${iso === sel ? 'sel' : ''}" ${fuera(iso) ? 'disabled' : ''}>${d.getDate()}</button>`; }).join('')}</div>
+      <div class="cal-pie"><button type="button" class="btn-link" data-hoy ${fuera(hoy) ? 'disabled' : ''}>Hoy</button>${inp.required ? '' : '<button type="button" class="btn-link muted" data-borrar>Borrar</button>'}</div>`;
+    $$('.cal-nav', pop).forEach(b => b.onclick = () => { ver = new Date(ver.getFullYear(), ver.getMonth() + Number(b.dataset.n), 1, 12); pintar(); });
+    $$('[data-d]', pop).forEach(b => b.onclick = () => elegir(b.dataset.d));
+    const bh = $('[data-hoy]', pop); if (bh) bh.onclick = () => elegir(hoy);
+    const bb = $('[data-borrar]', pop); if (bb) bb.onclick = () => elegir('');
+  };
+  pintar();
+  const r = inp.getBoundingClientRect(), alto = pop.offsetHeight, ancho = pop.offsetWidth;
+  const arriba = r.bottom + alto + 8 > window.innerHeight && r.top - alto - 8 > 0;
+  pop.style.top = `${arriba ? r.top - alto - 6 : r.bottom + 6}px`;
+  pop.style.left = `${Math.max(8, Math.min(r.left, window.innerWidth - ancho - 8))}px`;
+  setTimeout(() => { document.addEventListener('mousedown', calFuera, true); window.addEventListener('scroll', cerrarCalendario, true); window.addEventListener('resize', cerrarCalendario); }, 0);
+}
+const CAL_PROPIO = window.matchMedia?.('(pointer: fine)').matches;
+document.addEventListener('click', (e) => {
+  if (!CAL_PROPIO) return;
+  const inp = e.target.closest?.('input[type="date"]');
+  if (!inp || inp.disabled || inp.readOnly) return;
+  e.preventDefault();
+  if ($('#cal-pop')) cerrarCalendario(); else abrirCalendario(inp);
+});
+document.addEventListener('keydown', (e) => {
+  if (e.key === 'Escape' && $('#cal-pop')) { cerrarCalendario(); return; }
+  if (CAL_PROPIO && e.target.matches?.('input[type="date"]') && (e.key === 'F4' || (e.altKey && e.key === 'ArrowDown'))) { e.preventDefault(); abrirCalendario(e.target); }
+}, true);
+
+// ---------------------------------------------------------------------------
 //  Archivo de tesorería: vive en la app. Se arma desde la última versión guardada
 //  + los movimientos cargados + lo que agrega cada semana cerrada (libro.js + ExcelJS).
 // ---------------------------------------------------------------------------
@@ -1246,7 +1312,7 @@ function formMov(x = null) {
   const imp = x ? (d.formula ? d.formula.replace(/\./g, ',') : nAr(Math.abs(d.imp))) : '';
   return `<div class="fila mov-form">
       <div class="campo"><label for="m-cta-t">Cuenta</label>${comboHtml('m-cta', cta, nombreCta(cta), 'Escribí o elegí')}</div>
-      <div class="campo"><label for="m-f">Fecha</label><input type="date" id="m-f" value="${esc(d.f || hoyISO())}"></div>
+      <div class="campo"><label for="m-f">Fecha</label><input type="date" id="m-f" required value="${esc(d.f || hoyISO())}"></div>
       <div class="campo"><label for="m-top-t">Tipo Op.</label>${comboHtml('m-top', d.tipoOp || '', d.tipoOp || '', 'R, OP o n.º de cheque', 20)}</div>
     </div>
     <div class="campo"><label for="m-det-t">Detalle</label>${comboHtml('m-det', d.det || '', d.det || '', 'Escribí o elegí una descripción de las que ya se usan')}</div>
@@ -1300,7 +1366,7 @@ function modalCuotas(r, n, el) {
   const base = r.datos.det.replace(/[\s-]*\bcuotas?\b\s*\d*\s*(\/\s*\d+)?\s*$/i, '').trim(), mon = monedaCta(r.cuenta), sg = r.datos.imp < 0 ? -1 : 1;
   const filas = Array.from({ length: n }, (_, i) => ({ f: sumarMeses(r.datos.f, i), det: `${base} cuota ${i + 1}/${n}` }));
   modal(`<h2 style="margin-bottom:6px">Revisar las cuotas</h2><p class="muted" style="margin:0 0 12px">${esc(base)} · ${esc(nombreCta(r.cuenta))}. Se puede cambiar la fecha y el importe de cada una; si después una cuota viene distinta, se corrige al conciliar.</p>
-    <div class="tabla-wrap tabla-scroll" style="max-height:46vh"><table><thead><tr><th>Cuota</th><th>Fecha</th><th>Importe</th></tr></thead><tbody>${filas.map((q, i) => `<tr><td class="nw"><b>${i + 1}/${n}</b></td><td><input type="date" data-cf="${i}" value="${q.f}"></td><td><input data-ci="${i}" inputmode="decimal" value="${esc(nf.format(Math.abs(r.datos.imp)))}"></td></tr>`).join('')}</tbody></table></div>
+    <div class="tabla-wrap tabla-scroll" style="max-height:46vh"><table><thead><tr><th>Cuota</th><th>Fecha</th><th>Importe</th></tr></thead><tbody>${filas.map((q, i) => `<tr><td class="nw"><b>${i + 1}/${n}</b></td><td><input type="date" data-cf="${i}" required value="${q.f}"></td><td><input data-ci="${i}" inputmode="decimal" value="${esc(nf.format(Math.abs(r.datos.imp)))}"></td></tr>`).join('')}</tbody></table></div>
     <div class="acciones" style="justify-content:space-between;margin-top:14px"><span>Total: <b id="cuo-tot"></b></span><span class="acciones"><button class="btn" data-no>Cancelar</button><button class="btn btn-acento" data-si>${ICO.check}Guardar ${ent(n)} cuotas</button></span></div>`, {
     ancho: true, foco: false,
     alMontar: (m, cerrar) => {
@@ -1428,7 +1494,7 @@ async function fotoArchivo() {
   const p = (async () => {
     const bytes = await bytesVersion(v);
     const ctas = await new Promise((ok, mal) => {
-      const w = new Worker('foto.js?v=1.3.0');
+      const w = new Worker('foto.js?v=1.3.1');
       w.onmessage = (e) => { w.terminate(); e.data.ok ? ok(e.data.ctas) : mal(new Error(e.data.error)); };
       w.onerror = () => { w.terminate(); mal(new Error('No se pudo leer el archivo de tesorería.')); };
       w.postMessage(bytes);
