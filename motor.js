@@ -643,7 +643,7 @@ function proponer(id, m, px) {
     return P(`${o ? PROPIA[o] : 'Banco'} Franchris`, m.i < 0 ? '-' : '', o ? 'Está en la otra cuenta' : 'Transferencia entre cuentas propias', !!porCbu || otras.length === 1);
   }
   // depósitos en efectivo: el local lo pone la caja fuerte
-  if (/^(DEP\.? ?EFVO|DEPOSITO EN EFECTIVO|DEPOSITO POR CAJA|DEPOSITO EFVO|DEPOSITO AUT|DEP\.INTER|EFECTIVO$)/.test(C)) return P('Deposito en efectivo - Ver Local', '', 'Depósito en efectivo', false);
+  if (RE_DEP_BANCO.test(C)) return P('Deposito en efectivo - Ver Local', '', 'Depósito en efectivo', false);
   // e-cheq de terceros acreditado: por número en cartera
   const ch = C.match(/ECHEQ.*?\bQ ?(\d+)/);
   if (ch && m.i > 0) {
@@ -753,6 +753,15 @@ function conciliarSemana(archivos, sem) {
   const cartera = archivos.filter(a => a.tipo === 'cartera').flatMap(leerCartera);
   // renglón propuesto para cada movimiento que no está en el archivo
   const px = contextoPropuestas({ hojas, extractos, recibos, pagos, cartera: [...cartera, ...(sem.carteraAntes || [])], usadosR, usadosOP, cuentas, desde, aprendido: sem.aprendido });
+  // varios depósitos en efectivo del mismo día que suman un recibo: es un cliente que pagó en efectivo
+  for (const c of cuentas) {
+    const g = new Map();
+    for (const it of c.revisar) if (it.tipo === 'sin_renglon' && it.banco[0].i > 0 && RE_DEP_BANCO.test(sinAc(it.banco[0].c))) { const k = it.banco[0].f + '|' + sinAc(it.banco[0].c).slice(0, 14); if (!g.has(k)) g.set(k, []); g.get(k).push(it); }
+    for (const l of g.values()) {
+      const t = cent(l.reduce((a, it) => a + it.banco[0].i, 0)), rs = px.recibos.filter(r => !px.usados.has('r' + r.nro) && [r.dep, r.total].some(v => v && cent(v) === t) && Math.abs(diasEntre(r.f, l[0].banco[0].f)) <= 7);
+      if (rs.length === 1) { px.usados.add('r' + rs[0].nro); for (const it of l) it.prop = { det: nroRecCliente(rs[0].cliente), tipo: 'R', por: `Recibo ${rs[0].nro}${l.length > 1 ? ` (suma de ${l.length} depósitos)` : ''}`, seguro: true }; }
+    }
+  }
   for (const paso of [1, 2]) for (const c of cuentas) for (const it of c.revisar) if (it.tipo === 'sin_renglon' && !(it.prop && it.prop.seguro)) it.prop = proponer(c.id, it.banco[0], px);
   const gal = cuentas.find(x => x.id === 'galicia');
   // datos para "Copiar para tesorería": renglones de la semana y resumen del mes
@@ -823,6 +832,13 @@ function cruzarDepositos(deps, egs, desde = '') {
     const cs = [...g.values()].flatMap(xs => combos(xs, d.c));
     if (cs.length === 1) poner([d], cs[0], 'junto');
   }
+  for (const d of libreD()) {
+    // 3 bis) dos locales vecinos que depositan juntos (Torreón del Monje y Torreón Góndola)
+    const pal = (n) => sinAc(n).split(' ')[0], g = new Map();
+    for (const e of libreE()) if (!d.nombre && enVentana(d, e) && pal(e.local).length >= 5) { const k = pal(e.local) + '|' + e.f; if (!g.has(k)) g.set(k, []); g.get(k).push(e); }
+    const cs = [...g.values()].flatMap(xs => combos(xs, d.c)).filter(c => new Set(c.map(e => e.local)).size > 1);
+    if (cs.length === 1) { const l = [...new Set(cs[0].sort((a, b) => b.c - a.c).map(e => e.local))]; poner([d], cs[0], 'junto', { local: l.join(' y ') }); }
+  }
   }
   for (const d of libreD()) {
     // 4) el local está escrito pero el importe no es el mismo
@@ -865,7 +881,8 @@ function fotoLibro(datos) {
   return ctas;
 }
 
-const Motor = { leerRecibos, leerPagos, leerCartera, leerEmitidos, proponer, contextoPropuestas, aprender, cuitDe, CUENTAS, fotoLibro, cruzarDepositos, nombreDep, RE_DEP, cuentaPorId, NOMBRE_CAT, CATS_COMEX, leerArchivo, leerExtracto, leerHoja, conciliarCuenta, conciliarSemana, semanaPorDefecto, categoria, renglonDe, num, fecha, sumarDias, diasEntre, cent, r2 };
+const RE_DEP_BANCO = /^(DEP\.? ?EFVO|DEPOSITO EN EFECTIVO|DEPOSITO EFVO|DEPOSITO POR CAJA|DEPOSITO AUT|DEP\.? ?INTER|EFECTIVO$)/;
+const Motor = { VERSION: '1.4.2', RE_DEP_BANCO, leerRecibos, leerPagos, leerCartera, leerEmitidos, proponer, contextoPropuestas, aprender, cuitDe, CUENTAS, fotoLibro, cruzarDepositos, nombreDep, RE_DEP, cuentaPorId, NOMBRE_CAT, CATS_COMEX, leerArchivo, leerExtracto, leerHoja, conciliarCuenta, conciliarSemana, semanaPorDefecto, categoria, renglonDe, num, fecha, sumarDias, diasEntre, cent, r2 };
 if (typeof module === 'object' && module.exports) module.exports = Motor;
 else raiz.Motor = Motor;
 })(typeof window !== 'undefined' ? window : globalThis);

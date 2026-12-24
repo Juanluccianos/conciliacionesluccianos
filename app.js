@@ -804,7 +804,7 @@ async function conciliar(el, btn) {
     guardarArchivos(sub);
   } catch (e) { btn.disabled = false; btn.innerHTML = `${ICO.swap}Conciliar la semana`; toast('No se pudo conciliar: ' + e.message, true); return; }
   // partes: lo general y cada cuenta por separado
-  const partes = { general: { desde: res.desde, hasta: res.hasta, generado: res.generado, avisos: res.avisos, archivos: res.archivos, compromisos: res.compromisos, cheques: res.cheques, cartera: res.cartera, cobranzas: res.cobranzas, pagos: res.pagos, chequesNuevos: res.chequesNuevos, aprendido: res.aprendido, descripciones: res.descripciones, libro } };
+  const partes = { general: { desde: res.desde, hasta: res.hasta, generado: res.generado, avisos: res.avisos, archivos: res.archivos, compromisos: res.compromisos, cheques: res.cheques, cartera: res.cartera, cobranzas: res.cobranzas, pagos: res.pagos, chequesNuevos: res.chequesNuevos, aprendido: res.aprendido, descripciones: res.descripciones, motor: window.Motor.VERSION, libro } };
   for (const c of res.cuentas) partes['cta:' + c.id] = { ...c, copiar: res.copiar[c.id] || null };
   const resumen = {
     revisar_ids: res.cuentas.flatMap(c => c.revisar.map(it => it.id)),
@@ -950,6 +950,7 @@ function vRevisar(el) {
   if (f === 'listos' || f === 'comp') { const l = f === 'listos' ? listos : comp; cuerpo = l.length ? tablaProp(l, f, puede) : vacio('Nada para revisar', 'Todos los movimientos de la semana tienen su renglón.'); }
   else { const l = f === 'conf' ? conf : hechos; cuerpo = l.length ? l.slice(0, S.verRev || 40).map(tarjetaRev).join('') + (l.length > (S.verRev || 40) ? `<div class="acciones" style="justify-content:center"><button class="btn" id="rev-mas">Ver más (${ent(l.length - (S.verRev || 40))})</button></div>` : '') : vacio(f === 'conf' ? 'Nada para confirmar' : 'Todavía no se resolvió nada'); }
   el.innerHTML = `<div class="encabezado"><div><h1>Para revisar</h1><p>${AYUDA[f]}</p></div></div>
+    ${pend.length && puede && G().motor !== window.Motor.VERSION ? `<a class="panel panel-pad aviso-borrador" href="#/extractos">${ICO.refresh}<span><b>Esta semana se concilió con una versión anterior de la app.</b> Hay que volver a conciliarla para que proponga los renglones. Lo que ya se resolvió no se pierde.</span>${ICO.arrow}</a>` : ''}
     ${difs.map(c => { const k = controlSaldo(c.id), falta = pendientesDe(c.id).length; return `<a class="panel panel-pad aviso-borrador ${falta ? '' : 'aviso-rojo'}" href="#/cuenta/${c.id}">${ICO.alert}<span><b>${esc(c.nombre)} · diferencia de saldo de ${m$(k.dif, c.moneda)}.</b> ${k.inicial && Math.abs(k.dif - k.inicial) < 0.01 ? 'Ya venía de semanas anteriores: los movimientos de esta semana cierran.' : k.modo === 'cerrado' ? 'El “Saldo ok” del archivo no coincide con el extracto.' : falta ? `Faltan resolver ${ent(falta)} ${falta === 1 ? 'caso' : 'casos'} de esta cuenta.` : 'Con lo conciliado, el saldo del archivo no llega al del extracto.'}</span>${ICO.arrow}</a>`; }).join('')}
     ${segBtns([['listos', 'Listos para cargar', listos.length], ['comp', 'Para completar', comp.length], ['conf', 'Para confirmar', conf.length], ['hechos', 'Resueltos', hechos.length]], f, 'frev')}
     ${cuerpo}`;
@@ -1145,7 +1146,7 @@ async function traerCF(alAvanzar) {
   } catch (e) { CF.aviso = e.message; }
   finally { CF.trayendo = false; if (alAvanzar) alAvanzar(); }
 }
-const RE_DEP_BANCO = /^(DEP\.?\s?EFVO|DEPOSITO EN EFECTIVO|DEPOSITO POR CAJA|DEP\.INTER|EFECTIVO$)/i;
+const RE_DEP_BANCO = { test: (t) => window.Motor.RE_DEP_BANCO.test(String(t).toUpperCase().normalize('NFD').replace(/[\u0300-\u036f]/g, '').replace(/\s+/g, ' ').trim()) };
 // Depósitos de la semana: los renglones del archivo y los del banco que todavía no tienen renglón
 function depositosSemana() {
   const out = [];
@@ -1603,7 +1604,7 @@ async function fotoArchivo() {
   const p = (async () => {
     const bytes = await bytesVersion(v);
     const ctas = await new Promise((ok, mal) => {
-      const w = new Worker('foto.js?v=1.4.1');
+      const w = new Worker('foto.js?v=1.4.2');
       w.onmessage = (e) => { w.terminate(); e.data.ok ? ok(e.data.ctas) : mal(new Error(e.data.error)); };
       w.onerror = () => { w.terminate(); mal(new Error('No se pudo leer el archivo de tesorería.')); };
       w.postMessage(bytes);
