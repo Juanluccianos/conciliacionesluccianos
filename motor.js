@@ -607,6 +607,9 @@ function contextoPropuestas({ hojas, extractos, recibos, pagos, cartera, usadosR
     const k = Math.sign(f.imp) + '|' + sinAc(f.det); const o = h.get(k) || { det: f.det, tipo: f.tipo, signo: Math.sign(f.imp), n: 0, f: '' }; o.n++; if (f.f >= o.f) { o.f = f.f; o.det = f.det; o.tipo = f.tipo; } h.set(k, o);
   }
   px.hist = [...h.values()];
+  // cheques de clientes conocidos: los de cartera y los que ya se acreditaron ("Acreditacion cheque Nº3894-MICAKI SRL")
+  px.cheques = cartera.map(c => ({ n: Number(c.nro), cliente: nroRecCliente(c.cliente) }));
+  for (const x of Object.values(hojas)) for (const f of x.filas) { const q = f.imp > 0 && /CHEQ/.test(sinAc(f.det)) && String(f.det).match(/N[º°o]?\.?\s*0*(\d+)\s*-\s*(.{3,})$/i); if (q) px.cheques.push({ n: Number(q[1]), cliente: q[2].trim(), hist: true }); }
   // descripciones ya usadas, para sugerir al escribir
   const ds = new Map();
   for (const x of Object.values(hojas)) for (const f of x.filas) { if (!f.det || /^\d+$/.test(f.tipo) || f.f < sumarDias(desde, -200) || RE_DEP.test(f.det) || /CHEQ/.test(sinAc(f.det))) continue; const k = sinAc(f.det), o = ds.get(k) || [f.det, f.tipo, 0, '']; o[2]++; if (f.f > o[3]) o[3] = f.f; ds.set(k, o); }
@@ -618,11 +621,26 @@ function contextoPropuestas({ hojas, extractos, recibos, pagos, cartera, usadosR
   }
   return px;
 }
+// Cómo se reconoce a la otra parte: el número de cliente del servicio (cada medidor o partida es de un local) o el CUIT
+function claveDe(m) {
+  const sg = m.i > 0 ? '+' : '-', p = String(m.d || '').split('·').map(x => x.trim());
+  if (/PAGO DE SERV|DEB\. ?AUTOM/.test(sinAc(m.c)) && p.length >= 3 && /^\d{7,}$/.test(p[2])) return 'n' + p[2] + sg;
+  const q = cuitDe(m.c + ' ' + (m.d || '')); return q && q !== CUIT_PROPIO ? q + sg : '';
+}
 function aprender(px, m, det, tipo) {
-  const q = cuitDe(m.c + ' ' + (m.d || '')); if (!q || q === CUIT_PROPIO || !det) return;
-  const k = q + (m.i > 0 ? '+' : '-'), a = px.aprendido[k];
-  if (a && sinAc(a.det) !== sinAc(det)) { px.aprendido[k] = { ...a, varios: true }; return; }
-  if (!a) px.aprendido[k] = { det, tipo: tipo || '' };
+  const k = claveDe(m); if (!k || !det || /VER LOCAL|^TRANSFERENCIA RECIBIDA/.test(sinAc(det))) return;
+  const a = px.aprendido[k];
+  if (!a) { px.aprendido[k] = { det, tipo: tipo || '' }; return; }
+  if (sinAc(a.det) === sinAc(det) || (parecido(a.det, det) > 0.6 && parecido(det, a.det) > 0.6 && !/SIND|MUTUAL|ABL|EDEA|CTA PART/.test(sinAc(det))) || (a.ops || []).some(o => sinAc(o) === sinAc(det))) return;
+  // el mismo CUIT con más de un concepto (por ejemplo, un sindicato): se ofrecen las opciones
+  px.aprendido[k] = { ...a, varios: true, ops: [...(a.ops || [a.det]), det].slice(-8) };
+}
+// ¿Alcanza con el nombre del banco? No, si es un impuesto o servicio (falta el local), un sindicato, una transferencia a una
+// persona, un cheque sin cliente o un movimiento sin nombre: eso se clasifica a mano la primera vez.
+function faltaClasificar(m, p) {
+  if (p.seguro) return false;
+  const C = sinAc(m.c), T = C + ' ' + sinAc(m.d || '');
+  return !p.det || /VER LOCAL|^ACREDITACION CHEQUE/.test(sinAc(p.det)) || /PAGO DE SERV|P\.SERV|TERCEROS|DEBIN|B TO B|TRANSFERENCIA ENVIADA|PAGO CON QR|DB\.TRAN|NUMERO DE OPER|INTERDEP/.test(C) && m.i < 0 || /\bSIND|MUTUAL|CONSORCIO|ASOC\b|ASOCIACION/.test(T) || /FRANCHRIS$/.test(sinAc(p.det)) || (m.i > 0 && (/\//.test(p.det) || (/^TRANSF /.test(C) && p.det.length <= 10))) || !!p.varios || !/[A-Z]{3}/.test(sinAc(p.det));
 }
 function proponer(id, m, px) {
   const T = sinAc(m.c + ' ' + (m.d || '')), C = sinAc(m.c), q = cuitDe(m.c + ' ' + (m.d || '')), P = (det, tipo, por, seguro = true) => ({ det, tipo: tipo || '', por, seguro });
@@ -649,9 +667,14 @@ function proponer(id, m, px) {
   const ch = C.match(/ECHEQ.*?\bQ ?(\d+)/);
   if (ch && m.i > 0) {
     const n = String(Number(ch[1])), c = px.cartera.find(x => String(Number(x.nro)) === n && Math.abs(x.imp - m.i) < 1);
+    // las chequeras son correlativas: el cliente es el del número más cercano
+    const cerca = Number(n) >= 100 ? px.cheques.filter(x => Math.abs(x.n - Number(n)) <= (Number(n) >= 1000 ? 40 : 8)).sort((a, b) => Math.abs(a.n - Number(n)) - Math.abs(b.n - Number(n)) || (b.hist ? 1 : 0) - (a.hist ? 1 : 0)) : [];
+    if (!c && cerca.length) { const uno = Math.abs(cerca[0].n - Number(n)) <= 5 && cerca.every(x => parecido(cerca[0].cliente, x.cliente) > 0.5 || parecido(x.cliente, cerca[0].cliente) > 0.5); return { ...P(`Acreditacion cheque Nº${n}-${cerca[0].cliente}`, '', uno ? `Misma chequera que el Nº${cerca[0].n}` : `Número cercano al ${cerca[0].n}`, uno), ...(uno ? {} : { varios: true, ops: [...new Set(cerca.map(x => `Acreditacion cheque Nº${n}-${x.cliente}`))].slice(0, 6) }) }; }
     return c ? P(`Acreditacion cheque Nº${n}-${nroRecCliente(c.cliente)}`, '', 'Cheque en cartera') : P(`Acreditacion cheque Nº${n}`, '', 'Falta el cliente: no está en cheques en cartera', false);
   }
-  const nom = nombreBanco(m), ap = q ? px.aprendido[q + (m.i > 0 ? '+' : '-')] : null;
+  const nom = nombreBanco(m), ap = px.aprendido[claveDe(m)] || null;
+  if (ap && !ap.varios && claveDe(m)[0] === 'n') return P(ap.det, ap.tipo, 'Mismo número de cliente');
+  const elegir = () => ({ ...P(nom || ap.det, ap.tipo, 'Puede ser: ' + ap.ops.join(' · '), false), varios: true, ops: ap.ops });
   const hist = (min) => { const c = px.hist.filter(x => x.signo === Math.sign(m.i)).map(x => ({ x, s: parecido(nom, x.det) })).filter(o => o.s >= min).sort((a, b) => b.s - a.s || b.x.n - a.x.n); return c.length ? c[0].x : null; };
   if (m.i > 0) {
     // cobranza: recibo con el mismo importe
@@ -659,7 +682,7 @@ function proponer(id, m, px) {
     const conNombre = rs.filter(r => parecido(nom, r.cliente) > 0.5 || (ap && parecido(ap.det, r.cliente) > 0.5));
     const r = conNombre[0] || (rs.length === 1 && !nom ? rs[0] : null);
     if (r) { px.usados.add('r' + r.nro); const det = ap && !ap.varios ? ap.det : (hist(0.99)?.det || nroRecCliente(r.cliente)); aprender(px, m, det, 'R'); return { ...P(det, 'R', `Recibo ${r.nro}`), clave: mk }; }
-    if (ap && !ap.varios) return P(ap.det, ap.tipo, 'Mismo CUIT que otro cobro');
+    if (ap) return ap.varios ? elegir() : P(ap.det, ap.tipo, 'Mismo CUIT que otro cobro');
     const h = nom && hist(0.99);
     if (h) { if (h.tipo === 'R') aprender(px, m, h.det, 'R'); return P(h.det, h.tipo, 'Ya figura en el archivo'); }
     if (rs.length === 1) return P(nom || nroRecCliente(rs[0].cliente), 'R', nom ? `Recibo ${rs[0].nro}: mismo importe, otro nombre` : `Recibo ${rs[0].nro}: mismo importe`, false);
@@ -672,7 +695,7 @@ function proponer(id, m, px) {
   const ops = px.pagos.filter(p => !px.usados.has('p' + p.nro) && [p.transf, p.total].some(v => v && Math.abs(v + m.i) < 0.02) && Math.abs(diasEntre(p.f, m.f)) <= 10);
   const op = ops.find(p => parecido(nom, p.prov) > 0.5);
   if (op) { px.usados.add('p' + op.nro); return { ...P(nom || op.prov, 'OP', `Orden de pago ${op.nro}`), clave: mk }; }
-  if (ap && !ap.varios) return P(ap.det, ap.tipo, 'Mismo CUIT que otro pago');
+  if (ap) return ap.varios ? elegir() : P(ap.det, ap.tipo, 'Mismo CUIT que otro pago');
   if (ops.length === 1) return P(nom || ops[0].prov, 'OP', `Orden de pago ${ops[0].nro}: mismo importe, otro nombre`, false);
   return P(nom, nom && /PROVEED/.test(C) ? 'OP' : '', nom ? 'Nombre que trae el banco' : 'El banco no trae el nombre', false);
 }
@@ -883,7 +906,7 @@ function fotoLibro(datos) {
 }
 
 const RE_DEP_BANCO = /^(DEP\.? ?EFVO|DEPOSITO EN EFECTIVO|DEPOSITO EFVO|DEPOSITO POR CAJA|DEPOSITO AUT|DEP\.? ?INTER|EFECTIVO$)/;
-const Motor = { VERSION: '1.5.0', RE_DEP_BANCO, leerRecibos, leerPagos, leerCartera, leerEmitidos, proponer, contextoPropuestas, aprender, cuitDe, CUENTAS, fotoLibro, cruzarDepositos, nombreDep, RE_DEP, cuentaPorId, NOMBRE_CAT, CATS_COMEX, leerArchivo, leerExtracto, leerHoja, conciliarCuenta, conciliarSemana, semanaPorDefecto, categoria, renglonDe, num, fecha, sumarDias, diasEntre, cent, r2 };
+const Motor = { VERSION: '1.5.1', faltaClasificar, claveDe, RE_DEP_BANCO, leerRecibos, leerPagos, leerCartera, leerEmitidos, proponer, contextoPropuestas, aprender, cuitDe, CUENTAS, fotoLibro, cruzarDepositos, nombreDep, RE_DEP, cuentaPorId, NOMBRE_CAT, CATS_COMEX, leerArchivo, leerExtracto, leerHoja, conciliarCuenta, conciliarSemana, semanaPorDefecto, categoria, renglonDe, num, fecha, sumarDias, diasEntre, cent, r2 };
 if (typeof module === 'object' && module.exports) module.exports = Motor;
 else raiz.Motor = Motor;
 })(typeof window !== 'undefined' ? window : globalThis);

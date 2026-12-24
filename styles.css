@@ -1197,3 +1197,5 @@ tr.fila-cambio td { background: var(--warn-bg); }
   #vista .tabla-prop td:nth-child(3) { grid-column: 1 / 4; grid-row: 2; } #vista .tabla-prop td:nth-child(5) { grid-column: 1; grid-row: 3; } #vista .tabla-prop td:nth-child(6) { grid-column: 2 / 4; grid-row: 3; } #vista .tabla-prop td:nth-child(7) { grid-column: 1 / 4; grid-row: 4; }
   .tabla-prop input { font-size: 16px; }
 }
+.tabla-prop.con-ok th:nth-child(8) { width: 116px; } .tabla-prop.con-ok th:nth-child(3) { width: 19%; } .tabla-prop.con-ok th:nth-child(7) { width: 11%; } .tabla-prop.con-ok th:nth-child(4) { width: 132px; } .tabla-prop.con-ok th:nth-child(5) { width: 52px; }
+@media (max-width: 860px) { #vista .tabla-prop.con-ok td:nth-child(8) { grid-column: 1 / 4; grid-row: 5; text-align: right; } }

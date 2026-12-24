@@ -351,7 +351,7 @@ function resolverSola(it) {
   if (b.i < 0 && !p.seguro && (/haberes|remuneracion|deb lote/.test(C) || (!p.det && Math.abs(b.i) >= LIMITE_EGRESO))) return null;
   const cuit = window.Motor.cuitDe(b.c + ' ' + (b.d || ''));
   const det = p.det || (b.i > 0 && /^(credin|transf|- ref|\d+ - numero de op)/.test(C) ? `Transferencia recibida${cuit ? ' - CUIT ' + cuit : ''}` : '') || (b.i > 0 && RE_DEP_BANCO.test(b.c) ? 'Deposito en efectivo - Ver Local' : String(b.c).replace(/\s+/g, ' ').trim().slice(0, 80));
-  return ok({ accion: 'renglon', det, tipo: p.tipo || '', nota: '' }, { duda: !p.seguro, por: p.por });
+  return ok({ accion: 'renglon', det, tipo: p.tipo || '', nota: '' }, { duda: !p.seguro, clasificar: window.Motor.faltaClasificar(b, p), por: p.por, ops: p.ops });
 }
 const etiquetaSemana = (s) => `${fC(s.desde)} al ${fC(s.hasta)}`;
 
@@ -445,7 +445,8 @@ function estadoCta(id) {
   return 'ok';
 }
 const BADGE = { ok: '<span class="badge b-ok">Conciliada</span>', revisar: '<span class="badge b-warn">Para revisar</span>', dif: '<span class="badge b-error_shares">Diferencia de saldo</span>', falta: '<span class="badge b-aviso">Falta el extracto</span>', sinmov: '<span class="badge b-ok">Sin movimientos</span>', sinext: '<span class="badge b-aviso">Sin extracto ni movimientos</span>' };
-const totRevisar = () => CUENTAS.reduce((a, c) => a + pendientesDe(c.id).length, 0);
+const sinClasificar = () => { let n = 0; for (const [id, d] of cargaSola()) if (d.clasificar && !decMano(id)) n++; return n; };
+const totRevisar = () => CUENTAS.reduce((a, c) => a + pendientesDe(c.id).length, 0) + sinClasificar();
 const sinRecibo = () => (G()?.cobranzas || []).filter(x => !x.recibo && !dec('rec:' + x.id));
 
 // ---------------------------------------------------------------------------
@@ -787,11 +788,15 @@ async function agregarArchivos(lista, el) {
 // Lo aprendido (CUIT → cómo se escribe) viaja de una semana a la siguiente, con lo que se corrigió a mano
 async function aprendidoAntes(desde) {
   try {
-    const s = (S.tablero?.semanas || []).filter(x => x.desde <= desde).sort((a, b) => b.desde.localeCompare(a.desde))[0]; if (!s) return {};
-    const d = S.sem && S.sem.semana.id === s.id ? S.sem : await api('/api/semana/' + s.id);
-    const px = { aprendido: { ...(d.partes.general?.aprendido || {}) } };
-    for (const c of CUENTAS) for (const it of (d.partes['cta:' + c.id]?.revisar || [])) { const x = d.decisiones[it.id]?.datos; if (x?.accion === 'renglon' && it.banco[0]) window.Motor.aprender(px, it.banco[0], x.det, x.tipo); }
-    return { aprendido: px.aprendido, carteraAntes: d.partes.general?.cartera || [] }; // los cheques depositados esta semana estaban en cartera la anterior
+    const l = (S.tablero?.semanas || []).filter(x => x.desde <= desde).sort((a, b) => a.desde.localeCompare(b.desde)).slice(-3);
+    const px = { aprendido: {} }; let carteraAntes = [];
+    for (const s of l) {
+      const d = S.sem && S.sem.semana.id === s.id ? S.sem : await api('/api/semana/' + s.id);
+      for (const [k, v] of Object.entries(d.partes.general?.aprendido || {})) if (!px.aprendido[k] || v.varios) px.aprendido[k] = v;
+      for (const c of CUENTAS) for (const it of (d.partes['cta:' + c.id]?.revisar || [])) { const x = d.decisiones[it.id]?.datos; if (x?.accion === 'renglon' && it.banco[0]) { const k = window.Motor.claveDe(it.banco[0]); if (k && px.aprendido[k] && !px.aprendido[k].varios && it.prop && !it.prop.seguro && px.aprendido[k].det === it.prop.det) delete px.aprendido[k]; window.Motor.aprender(px, it.banco[0], x.det, x.tipo); } }
+      if (s.desde < desde) carteraAntes = d.partes.general?.cartera || []; // los cheques depositados esta semana estaban en cartera la anterior
+    }
+    return { aprendido: px.aprendido, carteraAntes };
   } catch (e) { return {}; }
 }
 // Los archivos de la última conciliación quedan en esta compu: para agregar uno que faltó no hay que subir todo de nuevo
@@ -963,35 +968,36 @@ function vRevisar(el) {
   if (!S.sem) return sinSemana(el);
   if (!cfDatos() && !esRecibos() && !CF.pidiendo) { CF.pidiendo = true; cargarCF().catch(() => null).finally(() => { CF.pidiendo = false; if (cfDatos() && location.hash === '#/revisar' && !ocupadoParaRedibujar()) redibujar(); }); }
   const todos = todosRevisar(), rev = todos.filter(it => !resuelto(it)), hechos = todos.filter(it => decMano(it.id));
-  const sola = todos.filter(it => it.tipo === 'sin_renglon' && !decMano(it.id) && dec(it.id)).map(it => ({ it, d: dec(it.id) })), dudas = sola.filter(x => x.d.duda);
-  const L = { rev, sola, hechos }, f = L[S.filtro.rev] ? S.filtro.rev : 'rev';
+  const sola0 = todos.filter(it => it.tipo === 'sin_renglon' && !decMano(it.id) && dec(it.id)).map(it => ({ it, d: dec(it.id) })), clas = sola0.filter(x => x.d.clasificar), sola = sola0.filter(x => !x.d.clasificar), dudas = sola.filter(x => x.d.duda);
+  const L = { rev, clas, sola, hechos }, f = L[S.filtro.rev] ? S.filtro.rev : 'rev';
   const difs = CUENTAS.filter(c => estadoCta(c.id) === 'dif'), puede = puedeConciliar() && S.sem.semana.estado !== 'cerrada';
   const AYUDA = {
     rev: 'Solo lo que necesita una respuesta: egresos que la app no reconoce, cuotas con otro importe, pagos al exterior y renglones sin movimiento en el banco.',
+    clas: 'El saldo ya los toma, pero el banco no dice lo suficiente: falta el local, el sindicato o el cliente. Se clasifican una vez y la app los recuerda para las semanas siguientes.',
     sola: 'Movimientos del banco que la app pasa sola al archivo. No hay que hacer nada; si un detalle no está bien, se corrige en la misma tabla.',
     hechos: 'Lo que se resolvió o se corrigió a mano. Se puede deshacer.',
   };
   const vacio = (t, x = '') => `<div class="panel"><div class="vacio"><span class="grande">${t}</span>${x}</div></div>`;
   const l = f === 'rev' ? rev : hechos, max = S.verRev || 40;
-  const cuerpo = f === 'sola' ? (sola.length ? tablaSola(sola, dudas, puede) : vacio('Nada cargado por la app', 'Todos los movimientos de la semana ya estaban en el archivo.'))
+  const cuerpo = f === 'clas' ? (clas.length ? tablaSola(clas, [], puede, true) : vacio('Nada para clasificar', 'Todos los renglones tienen su detalle.')) : f === 'sola' ? (sola.length ? tablaSola(sola, dudas, puede) : vacio('Nada cargado por la app', 'Todos los movimientos de la semana ya estaban en el archivo.'))
     : l.length ? l.slice(0, max).map(tarjetaRev).join('') + (l.length > max ? `<div class="acciones" style="justify-content:center"><button class="btn" id="rev-mas">Ver más (${ent(l.length - max)})</button></div>` : '')
     : f === 'rev' ? vacio('Nada para revisar', 'La semana está resuelta.') : vacio('Todavía no se resolvió nada a mano');
   el.innerHTML = `<div class="encabezado"><div><h1>Para revisar</h1><p>${AYUDA[f]}</p></div></div>
     ${rev.length + sola.length && puede && G().motor !== window.Motor.VERSION ? `<a class="panel panel-pad aviso-borrador" href="#/extractos">${ICO.refresh}<span><b>Esta semana se concilió con una versión anterior de la app.</b> Conviene volver a conciliarla: reconoce más nombres y los saldos quedan bien. Lo que ya se resolvió no se pierde.</span>${ICO.arrow}</a>` : ''}
     ${difs.map(c => { const k = controlSaldo(c.id); return `<a class="panel panel-pad aviso-borrador aviso-rojo" href="#/cuenta/${c.id}">${ICO.alert}<span><b>${esc(c.nombre)} · diferencia de saldo de ${m$(k.dif, c.moneda)}.</b> ${k.inicial && Math.abs(k.dif - k.inicial) < 0.01 ? 'Ya venía de semanas anteriores: los movimientos de esta semana cierran.' : k.modo === 'cerrado' ? 'El “Saldo ok” del archivo no coincide con el extracto.' : 'Con lo conciliado, el saldo del archivo no llega al del extracto.'}</span>${ICO.arrow}</a>`; }).join('')}
-    ${segBtns([['rev', 'Para revisar', rev.length], ['sola', 'Cargados por la app', sola.length], ['hechos', 'Resueltos a mano', hechos.length]], f, 'frev')}
+    ${segBtns([['rev', 'Para revisar', rev.length], ['clas', 'Para clasificar', clas.length], ['sola', 'Cargados por la app', sola.length], ['hechos', 'Resueltos a mano', hechos.length]], f, 'frev')}
     ${cuerpo}`;
   $$('[data-frev]', el).forEach(b => b.onclick = () => { S.filtro.rev = b.dataset.frev; S.verRev = 0; vRevisar(el); });
   const mas = $('#rev-mas'); if (mas) mas.onclick = () => { S.verRev = max + 80; vRevisar(el); };
-  if (f === 'sola') conectarSola(el, sola); else conectarRev(el);
+  if (f === 'sola' || f === 'clas') conectarSola(el, f === 'sola' ? sola : clas); else conectarRev(el);
 }
-function tablaSola(sola, dudas, puede) {
+function tablaSola(sola, dudas, puede, clas) {
   const g = S.filtro.sola === 'duda' && dudas.length ? 'duda' : 'todos', q = normal(S.filtro.revQ || '');
   const vis = (g === 'duda' ? dudas : sola).filter(({ it, d }) => !q || normal([nombreCta(it.cta), it.banco[0].c, it.banco[0].d, d.datos.det, m$(it.banco[0].i), it.banco[0].i].join(' ')).includes(q));
-  return `<div class="panel"><div class="panel-pad dep-filtros">${segBtns([['todos', 'Todos', sola.length], ['duda', 'Con el nombre del banco', dudas.length]], g, 'fsola')}<input type="search" id="prop-q" placeholder="Buscar por cuenta, detalle o importe" value="${esc(S.filtro.revQ || '')}"></div>
-    <div class="tabla-wrap"><table class="tabla-parejas tabla-prop"><thead><tr><th>Fecha</th><th>Cuenta</th><th>Movimiento del banco</th><th class="num">Importe</th><th>Tipo</th><th>Detalle en el archivo</th><th>De dónde sale</th></tr></thead><tbody>
+  return `<div class="panel"><div class="panel-pad dep-filtros">${clas ? '<span class="muted small">Escribir el detalle y pasar al siguiente con Enter. Si el nombre del banco está bien, tocar “Está bien”.</span>' : segBtns([['todos', 'Todos', sola.length], ['duda', 'Con el nombre del banco', dudas.length]], g, 'fsola')}<input type="search" id="prop-q" placeholder="Buscar por cuenta, detalle o importe" value="${esc(S.filtro.revQ || '')}"></div>
+    <div class="tabla-wrap"><table class="tabla-parejas tabla-prop ${clas ? 'con-ok' : ''}"><thead><tr><th>Fecha</th><th>Cuenta</th><th>Movimiento del banco</th><th class="num">Importe</th><th>Tipo</th><th>Detalle en el archivo</th><th>${clas ? 'Ayuda' : 'De dónde sale'}</th>${clas && puede ? '<th></th>' : ''}</tr></thead><tbody>
     ${vis.map(({ it, d }) => { const m = it.banco[0], t = (m.c + (m.d && !String(m.c).includes(m.d) ? ' · ' + m.d.replace(/^\d{6} - [^·]*·?\s*/, '') : '')).trim().replace(/\s*·$/, ''); return `<tr data-it="${esc(it.id)}"><td class="mono fecha">${fC(m.f)}</td><td class="nw">${esc(nombreCta(it.cta))}</td><td class="prop-mov" title="${esc(t)}"><div>${esc(t)}</div></td><td class="num">${m$(m.i, monedaCta(it.cta))}</td>
-      ${puede ? `<td><input data-tipo value="${esc(d.datos.tipo)}" maxlength="8" aria-label="Tipo de operación"></td><td class="prop-det"><input data-det value="${esc(d.datos.det)}" maxlength="160" aria-label="Detalle" autocomplete="off"></td>` : `<td>${esc(d.datos.tipo)}</td><td class="prop-det">${esc(d.datos.det)}</td>`}<td class="prop-mov prop-por" title="${esc(d.por || '')}"><div>${esc(d.por || '')}</div></td></tr>`; }).join('')}
+      ${puede ? `<td><input data-tipo value="${esc(d.datos.tipo)}" maxlength="8" aria-label="Tipo de operación"></td><td class="prop-det"><input data-det value="${esc(d.datos.det)}" maxlength="160" aria-label="Detalle" autocomplete="off"></td>` : `<td>${esc(d.datos.tipo)}</td><td class="prop-det">${esc(d.datos.det)}</td>`}<td class="prop-mov prop-por" title="${esc(d.por || '')}"><div>${esc(d.por || '')}</div></td>${clas && puede ? `<td class="num"><button class="btn btn-chico" data-bien>${ICO.check}Está bien</button></td>` : ''}</tr>`; }).join('')}
     </tbody></table></div>${vis.length ? '' : '<div class="vacio">No hay movimientos con esa búsqueda.</div>'}</div>`;
 }
 function conectarSola(el, sola) {
@@ -1002,18 +1008,19 @@ function conectarSola(el, sola) {
     // la corrección se guarda al salir del campo, sin redibujar la tabla
     const guardar = () => { const o = por.get(id).d.datos, d = det.value.trim(), t = tipo.value.trim(); if (d.length < 3) { det.value = o.det; return; } if (d === o.det && t === o.tipo && !decMano(id)) return; decidir(id, { accion: 'renglon', det: d, tipo: t, nota: '' }, 'Detalle corregido', true); };
     det.onchange = tipo.onchange = guardar;
-    det.onfocus = () => sugerirDet(det, por.get(id).it.cta);
+    const bien = $('[data-bien]', tr); if (bien) bien.onclick = () => { decidir(id, { accion: 'renglon', det: det.value.trim() || por.get(id).d.datos.det, tipo: tipo.value.trim(), nota: '' }, 'Clasificado'); };
+    det.onfocus = () => sugerirDet(det, por.get(id).it.cta, por.get(id).d.ops);
     det.onkeydown = (e) => { if (e.key === 'Enter') { e.preventDefault(); cerrarSug(); const n = tr.nextElementSibling && $('[data-det]', tr.nextElementSibling); if (n) n.focus(); else det.blur(); } };
   });
   const q = $('#prop-q'); if (q) q.oninput = () => { S.filtro.revQ = q.value; const p = q.selectionStart; vRevisar(el); const n = $('#prop-q'); n.focus(); n.setSelectionRange(p, p); };
 }
 // Descripciones ya usadas en el archivo, mientras se escribe el detalle
 function cerrarSug() { $('#sug-det')?.remove(); window.removeEventListener('scroll', cerrarSug, true); }
-function sugerirDet(inp, cta) {
+function sugerirDet(inp, cta, ops) {
   const op = detallesDe(cta);
-  const pintar = () => {
-    cerrarSug(); const t = normal(inp.value.trim()); if (t.length < 2 || document.activeElement !== inp) return;
-    const l = op.filter(o => normal(o.t).includes(t) && normal(o.t) !== t).slice(0, 7); if (!l.length) return;
+  const pintar = (alEntrar) => {
+    cerrarSug(); const t = normal(inp.value.trim()); if (document.activeElement !== inp || (t.length < 2 && !ops)) return;
+    const l = ops && (alEntrar === true || t.length < 2) ? ops.map(o => ({ v: o, t: o, s: 'Usado antes' })) : op.filter(o => normal(o.t).includes(t) && normal(o.t) !== t).slice(0, 7); if (!l.length) return;
     const d = document.createElement('div'); d.id = 'sug-det'; d.className = 'combo-pan'; const r = inp.getBoundingClientRect();
     d.style.cssText = `position:fixed;z-index:900;left:${r.left}px;top:${r.bottom + 4}px;width:${Math.max(r.width, 280)}px;right:auto`;
     d.innerHTML = l.map((o, i) => `<button type="button" data-i="${i}"><span>${esc(o.t)}</span><small>${esc(o.s || '')}</small></button>`).join('');
@@ -1022,6 +1029,7 @@ function sugerirDet(inp, cta) {
     $$('button', d).forEach(b => b.onmousedown = (e) => { e.preventDefault(); inp.value = l[Number(b.dataset.i)].v; inp.dispatchEvent(new Event('input', { bubbles: true })); cerrarSug(); });
     window.addEventListener('scroll', cerrarSug, true);
   };
+  if (ops) pintar(true);
   inp.addEventListener('input', pintar); inp.onblur = () => { inp.removeEventListener('input', pintar); cerrarSug(); };
 }
 
@@ -1621,7 +1629,7 @@ async function fotoArchivo() {
   const p = (async () => {
     const bytes = await bytesVersion(v);
     const ctas = await new Promise((ok, mal) => {
-      const w = new Worker('foto.js?v=1.5.0');
+      const w = new Worker('foto.js?v=1.5.1');
       w.onmessage = (e) => { w.terminate(); e.data.ok ? ok(e.data.ctas) : mal(new Error(e.data.error)); };
       w.onerror = () => { w.terminate(); mal(new Error('No se pudo leer el archivo de tesorería.')); };
       w.postMessage(bytes);
@@ -1882,12 +1890,14 @@ async function cerrarSemana(el) {
   const { cambios, detalle } = cambiosCierre();
   const nLoc = detalle.reduce((a, x) => a + (x.locales || 0), 0);
   const nCh = detalle.reduce((a, x) => a + (x.chNuevos || 0), 0);
+  const nClas = sinClasificar();
   const pendRev = todosRevisar().filter(it => !resuelto(it)).length;
   const conDif = CUENTAS.filter(c => estadoCta(c.id) === 'dif').map(c => c.nombre);
   const sinExt = CUENTAS.filter(c => { const d = ctaDatos(c.id); return !d || d.sinExtracto; }).map(c => c.nombre);
   const nMov = movsPendientes().filter(x => x.id > 0 && x.id <= lib.hasta).length;
   const filas = detalle.map(x => `<tr><td class="nw"><b>${esc(nombreCta(x.id))}</b></td>${x.yaEstaba ? '<td colspan="4" class="muted">Ya tenía su “Saldo ok”: no se toca</td>' : `<td class="num">${x.nuevos || '—'}</td><td class="num">${x.terminos || '—'}</td><td class="num">${x.correcciones || '—'}</td><td class="num">${x.cheques === null ? '—' : ent(x.cheques)}</td>`}</tr>`).join('');
   const avisos = [
+    nClas ? `Hay ${ent(nClas)} renglones para clasificar: pasan al archivo con el nombre que trae el banco.` : '',
     pendRev ? `Quedan ${ent(pendRev)} casos sin resolver en “Para revisar”: no pasan al archivo.` : '',
     conDif.length ? `Cuentas con diferencia de saldo: ${conDif.join(', ')}.` : '',
     sinExt.length ? `Sin extracto (no se marca el “Saldo ok”): ${sinExt.join(', ')}.` : '',
