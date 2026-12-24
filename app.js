@@ -388,6 +388,7 @@ function ajustesCuenta(id) {
   }
   return { nuevos, terminos, cambios };
 }
+const hastaCta = (id) => ctaDatos(id)?.hasta || S.sem.semana.hasta;
 function controlSaldo(id) {
   const c = ctaDatos(id); if (!c || c.sinExtracto) return null;
   const k = c.control || {};
@@ -1018,9 +1019,9 @@ function vCuenta(el, id) {
   const pend = pendientesDe(id);
   let control = '';
   if (k) control = `<div class="kpis">
-      ${kpi(`Saldo del extracto al ${fC(S.sem.semana.hasta)}`, m$(k.banco, mon), 'Lo que dice el banco', { clase: 'pista' })}
+      ${kpi(`Saldo del extracto al ${fC(hastaCta(id))}`, m$(k.banco, mon), 'Lo que dice el banco', { clase: 'pista' })}
       ${k.pend ? kpi('Cheques sin debitar', m$(k.pend, mon), 'Emitidos que el banco todavía no debitó', { href: '#/cheques' }) : ''}
-      ${kpi('Saldo del archivo', k.archivo === null ? '—' : m$(k.archivo, mon), k.modo === 'cerrado' ? `“Saldo ok” del ${fC(S.sem.semana.hasta)}` : k.modo === 'abierto' ? k.origen : `Falta el “Saldo ok” del ${fC(k.falta)}`)}
+      ${kpi('Saldo del archivo', k.archivo === null ? '—' : m$(k.archivo, mon), k.modo === 'cerrado' ? `“Saldo ok” del ${fC(hastaCta(id))}` : k.modo === 'abierto' ? k.origen : `Falta el “Saldo ok” del ${fC(k.falta)}`)}
       ${kpi('Diferencia', k.dif === null ? '—' : m$(k.dif, mon), k.dif === null ? 'No se puede controlar el saldo' : (Math.abs(k.dif) < 0.01 ? (k.pend ? 'Extracto − cheques = archivo' : 'Saldo igual al extracto') : (k.inicial && Math.abs(k.dif - k.inicial) < 0.01 ? 'Ya venía de antes: la semana cierra' : 'Hay que encontrarla')), { clase: k.dif === null ? '' : (Math.abs(k.dif) < 0.01 ? 'ok' : 'alerta') })}
     </div>`;
   const tabs = [['grupos', 'Agrupados', c.grupos.length], ['pares', 'Con su renglón', c.pares.length], ['revisar', 'Para revisar', pend.length]];
@@ -1035,7 +1036,7 @@ function vCuenta(el, id) {
     cuerpo = `<div class="tabla-wrap tabla-scroll"><table><thead><tr><th>Fecha</th><th>Movimiento del banco</th><th class="num">Importe</th><th>Renglón del archivo</th><th>Cruce</th></tr></thead><tbody>
       ${c.pares.map(p => `<tr><td class="mono fecha">${fF(p.f)}</td><td>${celda(p.c, 'class="celda-txt mono"')}</td><td class="num">${m$(p.i, mon)}</td><td>${celda((p.tipo && p.tipo !== '-' ? p.tipo + ' · ' : '') + p.det)}</td><td>${COMO[p.como] || ''}</td></tr>`).join('')}</tbody></table></div>`;
   } else cuerpo = pend.length ? `<div class="panel-pad">${pend.map(it => tarjetaRev({ ...it, cta: id })).join('')}</div>` : '<div class="vacio"><span class="grande">Nada para revisar</span>Todos los movimientos de la cuenta tienen su renglón.</div>';
-  el.innerHTML = `<div class="encabezado"><div><h1>${esc(cfg.nombre)}</h1><p>${esc(cfg.banco)} · ${mon === 'USD' ? 'dólares' : 'pesos'} · semana del ${fF(S.sem.semana.desde)} al ${fF(S.sem.semana.hasta)}${c.archivo ? ' · ' + esc(c.archivo) : ''}</p></div>
+  el.innerHTML = `<div class="encabezado"><div><h1>${esc(cfg.nombre)}</h1><p>${esc(cfg.banco)} · ${mon === 'USD' ? 'dólares' : 'pesos'} · conciliada del ${fF(c.desde || S.sem.semana.desde)} al ${fF(hastaCta(id))}${c.hasta ? ' (hasta donde llega el extracto)' : ''}${c.archivo ? ' · ' + esc(c.archivo) : ''}</p></div>
       <div class="acciones">${BADGE[e]}<a class="btn" href="#/archivo">${ICO.doc}Archivo de tesorería</a></div></div>
     ${control}
     <div class="panel"><div class="tabs">${tabs.map(t => `<button type="button" data-tab="${t[0]}" class="${t[0] === tab ? 'activo' : ''}">${t[1]} · ${t[2]}</button>`).join('')}</div>${cuerpo}</div>`;
@@ -1074,7 +1075,7 @@ function vCheques(el) {
     </div>
     ${k ? `<div class="panel panel-pad" style="margin-bottom:16px"><div class="cuadre-ch">
       <div><span class="muted small">Saldo del extracto Galicia $</span><b>${m$(k.banco)}</b></div><span class="op">−</span>
-      <div><span class="muted small">Cheques emitidos sin debitar al ${fC(S.sem.semana.hasta)}</span><b>${m$(k.pend)}</b></div><span class="op">=</span>
+      <div><span class="muted small">Cheques emitidos sin debitar al ${fC(hastaCta('galicia'))}</span><b>${m$(k.pend)}</b></div><span class="op">=</span>
       <div><span class="muted small">Saldo del archivo de tesorería</span><b>${k.archivo === null ? '—' : m$(k.archivo)}</b></div>
       ${k.dif === null ? '' : Math.abs(k.dif) < 0.01 ? '<span class="badge b-ok">Cuadra al centavo</span>' : `<span class="badge b-error_shares">Diferencia ${m$(k.dif)}</span>`}</div></div>` : ''}
     <div class="panel"><div class="tabs">${[['emitidos', 'Emitidos sin debitar', adeb.length + fut.length], ['vencidos', 'Vencidos sin cobrar', venc.length], ['cartera', 'En cartera', car.length]].map(t => `<button type="button" data-tch="${t[0]}" class="${t[0] === tab ? 'activo' : ''}">${t[1]} · ${t[2]}</button>`).join('')}</div>${cuerpo}</div>`;
@@ -1401,10 +1402,10 @@ function cambiosCierre() {
     for (const dl of localesParaArchivo(c.id)) { out.push({ tipo: 'edicion', hoja, buscar: { f: dl.f, det: dl.det, imp: dl.imp }, det: detDep(dl) }); x.locales = (x.locales || 0) + 1; }
     for (const ch of aj.cambios) { out.push({ tipo: 'edicion', hoja, buscar: { f: ch.f, det: ch.det, imp: ch.antes }, imp: ch.ahora, nota: `Importe original ${m$(ch.antes).replace('−', '')}` }); x.correcciones++; }
     for (const r of dc.resumen) if (r.tDeb || r.tCred) { out.push({ tipo: 'resumen', hoja, mes: r.mes, det: r.det, deb: r.tDeb, cred: r.tCred }); x.terminos++; }
-    out.push({ tipo: 'marcador', hoja, f: hasta });
+    out.push({ tipo: 'marcador', hoja, f: d.hasta || hasta });
     if (c.cheques) {
       for (const q of (G().chequesNuevos || [])) { out.push({ tipo: 'alta', hoja, f: q.f, tipoOp: String(q.nro), det: q.benef, imp: -q.imp, nota: '' }); x.chNuevos = (x.chNuevos || 0) + 1; }
-      const lista = (d.chequesPend || []).map(q => ({ f: q.f, nro: q.nro, benef: q.benef, imp: q.imp, vencido: window.Motor.diasEntre(q.f, hasta) > 30 }));
+      const lista = (d.chequesPend || []).map(q => ({ f: q.f, nro: q.nro, benef: q.benef, imp: q.imp, vencido: window.Motor.diasEntre(q.f, d.hasta || hasta) > 30 }));
       out.push({ tipo: 'cheques', hoja, saldoBanco: d.control && d.control.saldoFin, lista }); x.cheques = lista.length;
     }
     detalle.push(x);
@@ -1602,7 +1603,7 @@ async function fotoArchivo() {
   const p = (async () => {
     const bytes = await bytesVersion(v);
     const ctas = await new Promise((ok, mal) => {
-      const w = new Worker('foto.js?v=1.4.0');
+      const w = new Worker('foto.js?v=1.4.1');
       w.onmessage = (e) => { w.terminate(); e.data.ok ? ok(e.data.ctas) : mal(new Error(e.data.error)); };
       w.onerror = () => { w.terminate(); mal(new Error('No se pudo leer el archivo de tesorería.')); };
       w.postMessage(bytes);
@@ -1634,7 +1635,7 @@ function proyeccion(foto) {
   for (const c of CUENTAS) {
     const x = foto[c.id]; if (!x || x.saldo === null) continue;
     // si la última semana conciliada termina en la misma fecha, manda el saldo del extracto
-    const k = S.sem && S.sem.semana.hasta === x.marca ? controlSaldo(c.id) : null;
+    const k = S.sem && hastaCta(c.id) === x.marca ? controlSaldo(c.id) : null;
     const banco = k && k.banco !== undefined && k.banco !== null ? k.banco : x.saldo;
     const its = x.filas.map(([f, tipo, det, imp]) => ({ f, tipo, det, imp, cheque: !!c.cheques && /^\d{4,}$/.test(tipo) }));
     for (const m of movsPendientes()) if (m.cuenta === c.id) its.push({ f: m.datos.f, tipo: m.datos.tipoOp || '', det: m.datos.det, imp: m.datos.imp, nuevo: true, cheque: false });

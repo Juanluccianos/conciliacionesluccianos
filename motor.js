@@ -598,7 +598,7 @@ function nombreBanco(m) {
   return /^[A-Z0-9]{18,}$/.test(n) || !/[A-Z]{3}/i.test(n) ? '' : n;
 }
 function contextoPropuestas({ hojas, extractos, recibos, pagos, cartera, usadosR, usadosOP, cuentas, desde, aprendido }) {
-  const px = { extractos, recibos: recibos.filter(r => !usadosR.has(r.nro)), pagos: pagos.filter(p => !usadosOP.has(p.nro)), cartera, usados: new Set(), aprendido: { ...(aprendido || {}) }, hist: [], porCuit: {} };
+  const px = { extractos, hojas, recibos: recibos.filter(r => !usadosR.has(r.nro)), pagos: pagos.filter(p => !usadosOP.has(p.nro)), cartera, usados: new Set(), aprendido: { ...(aprendido || {}) }, hist: [], porCuit: {} };
   // historial: los nombres ya escritos en el archivo, con cuántas veces se usaron
   const h = new Map();
   for (const [id, x] of Object.entries(hojas)) for (const f of x.filas) {
@@ -637,7 +637,7 @@ function proponer(id, m, px) {
   if (/DEB LOTE/.test(C)) return P('Sueldos', '', 'Acreditación de haberes', false);
   if (q === CUIT_PROPIO || /FRANCHRIS2010|MACRONLINE|CUENTA PROPIA|MISMO TIT|MIS TIT|DNET CREDITO/.test(T)) {
     if (/EFECTIVO|DEP\.INTER|POR CAJA|EFVO/.test(C)) return P('Deposito en efectivo - Ver Local', '', 'Depósito en efectivo', false);
-    const otras = [0, 1].map(t => Object.entries(px.extractos).filter(([o, e]) => o !== id && PROPIA[o] && e.movs.some(x => cent(x.i) === -cent(m.i) && Math.abs(diasEntre(x.f, m.f)) <= t))).find(l => l.length) || [], otra = otras[0];
+    const otras = [0, 1].map(t => Object.entries(px.extractos).filter(([o, e]) => o !== id && PROPIA[o] && e.movs.some(x => cent(x.i) === -cent(m.i) && Math.abs(diasEntre(x.f, m.f)) <= t))).find(l => l.length) || Object.entries(px.hojas).filter(([o, h]) => o !== id && PROPIA[o] && h.filas.some(x => cent(x.imp) === -cent(m.i) && Math.abs(diasEntre(x.f, m.f)) <= 1 && /FRANCHRIS/.test(sinAc(x.det)))), otra = otras[0];
     const cbu = (T.match(/\b(285|007|017|011|014|072)-/) || [])[1], porCbu = { 285: 'macro', '007': 'galicia', '017': 'bbva', '011': 'nacion', '014': 'bapro', '072': 'santander' }[cbu];
     const o = porCbu || (otra && otra[0]);
     return P(`${o ? PROPIA[o] : 'Banco'} Franchris`, m.i < 0 ? '-' : '', o ? 'Está en la otra cuenta' : 'Transferencia entre cuentas propias', !!porCbu || otras.length === 1);
@@ -688,28 +688,44 @@ function conciliarSemana(archivos, sem) {
     const a = archivos.find(x => x.tipo === 'banco' && x.cuenta === c.id);
     if (!a) { const h = hojas[c.id]; cuentas.push({ id: c.id, nombre: c.nombre, hoja: c.hoja, moneda: c.moneda, banco: c.banco, sinExtracto: true, filasSemana: h ? h.filas.filter(x => x.f >= desde && x.f <= hasta).length : 0, movs: 0, grupos: [], pares: [], revisar: [], control: {}, chequesPend: [] }); continue; }
     let ext;
-    try { ext = leerExtracto(a, desde, hasta); } catch (e) { avisos.push(`${c.nombre}: no se pudo leer ${a.nombre} (${e.message})`); continue; }
+    // cada cuenta corta donde llega su extracto y arranca al día siguiente de su último "Saldo ok"
+    const semC = { ...sem, desde, hasta };
+    try {
+      ext = leerExtracto(a, desde, hasta);
+      const h = hojas[c.id], ult = ext.ultima;
+      if (ult && ult >= desde && ult < hasta && (h && h.filas.some(x => x.f > ult && x.f <= hasta) || new Set(ext.movs.map(m => m.f)).size >= 3)) semC.hasta = ult;
+      const mk = (h ? h.marcadores : []).filter(x => x.f && x.f < desde).sort((x, y) => x.f.localeCompare(y.f)).pop();
+      if (mk && mk.f < sumarDias(desde, -1) && mk.f >= sumarDias(desde, -7) && ext.primera && ext.primera <= sumarDias(mk.f, 1)) {
+        const antes = leerExtracto(a, sumarDias(mk.f, 1), sumarDias(desde, -1));
+        if (antes.movs.length) semC.desde = sumarDias(mk.f, 1);
+      }
+      if (semC.hasta !== hasta || semC.desde !== desde) ext = leerExtracto(a, semC.desde, semC.hasta);
+    } catch (e) { avisos.push(`${c.nombre}: no se pudo leer ${a.nombre} (${e.message})`); continue; }
     extractos[c.id] = ext;
-    const r = conciliarCuenta(c, ext, hojas[c.id], sem);
+    const r = conciliarCuenta(c, ext, hojas[c.id], semC);
+    if (semC.hasta !== hasta) r.hasta = semC.hasta;
+    if (semC.desde !== desde) r.desde = semC.desde;
     r.archivo = a.nombre; r.rango = [ext.primera, ext.ultima];
-    if (ext.ultima && ext.ultima < hasta && ext.total) avisos.push(`${c.nombre}: el extracto llega hasta el ${ext.ultima.split('-').reverse().join('/')}.`);
+    if (ext.ultima && ext.ultima < hasta && ext.total) avisos.push(`${c.nombre}: el extracto llega hasta el ${ext.ultima.split('-').reverse().join('/')}${r.hasta ? ' y se concilia hasta ese día' : ''}.`);
+    if (r.desde) avisos.push(`${c.nombre}: se concilia desde el ${r.desde.split('-').reverse().join('/')}, el día siguiente de su último “Saldo ok”.`);
     cuentas.push(r);
   }
   // cheques emitidos que figuran en el listado del banco y no en el archivo: los que vencen más adelante se agregan solos
   const chequesNuevos = [];
+  const corte = (id) => { const x = cuentas.find(z => z.id === id); return [(x && x.desde) || desde, (x && x.hasta) || hasta]; };
   const emit = archivos.filter(a => a.tipo === 'emitidos').flatMap(leerEmitidos);
   if (emit.length && hojas.galicia) {
     const enArchivo = new Set([...hojas.galicia.filas.filter(x => /^\d+$/.test(x.tipo)).map(x => String(Number(x.tipo))), ...(hojas.galicia.bloque || []).map(b => String(Number(b.nro)))]);
     const gal = cuentas.find(x => x.id === 'galicia');
-    for (const e of emit) if (!enArchivo.has(e.nro) && gal && e.f > hasta && !/ANULAD|RECHAZ|REPUDIAD|DEVUELT|CADUCAD/.test(sinAc(e.estado))) chequesNuevos.push({ f: e.f, nro: e.nro, benef: e.benef, imp: e.imp });
-    else if (!enArchivo.has(e.nro) && gal && e.f <= hasta && !/ANULAD|RECHAZ|REPUDIAD|DEVUELT|CADUCAD|PAGAD/.test(sinAc(e.estado))) gal.revisar.push({ id: `galicia:cheque:${e.f}:${cent(e.imp)}:${e.nro}`, tipo: 'cheque', titulo: 'Cheque emitido que no está en el archivo', banco: [{ f: e.f, c: `ECHEQ N.º ${e.nro} · ${e.benef}`, i: -e.imp }], archivo: [], dif: -e.imp });
+    for (const e of emit) if (!enArchivo.has(e.nro) && gal && e.f > corte('galicia')[1] && !/ANULAD|RECHAZ|REPUDIAD|DEVUELT|CADUCAD/.test(sinAc(e.estado))) chequesNuevos.push({ f: e.f, nro: e.nro, benef: e.benef, imp: e.imp });
+    else if (!enArchivo.has(e.nro) && gal && e.f <= corte('galicia')[1] && !/ANULAD|RECHAZ|REPUDIAD|DEVUELT|CADUCAD|PAGAD/.test(sinAc(e.estado))) gal.revisar.push({ id: `galicia:cheque:${e.f}:${cent(e.imp)}:${e.nro}`, tipo: 'cheque', titulo: 'Cheque emitido que no está en el archivo', banco: [{ f: e.f, c: `ECHEQ N.º ${e.nro} · ${e.benef}`, i: -e.imp }], archivo: [], dif: -e.imp });
   }
   // compromisos (renglones futuros del archivo) y cheques propios por vencer
   const compromisos = [], chequesFut = chequesNuevos.map(q => ({ f: q.f, nro: q.nro, benef: q.benef, imp: q.imp }));
   for (const c of CUENTAS) {
     const h = hojas[c.id]; if (!h) continue;
     for (const x of h.filas) {
-      if (x.f <= hasta || x.f > sumarDias(hasta, 200)) continue;
+      if (x.f <= corte(c.id)[1] || x.f > sumarDias(hasta, 200)) continue;
       if (c.cheques && /^\d+$/.test(x.tipo)) { chequesFut.push({ f: x.f, nro: x.tipo, benef: x.det, imp: r2(-x.imp) }); continue; }
       compromisos.push({ f: x.f, cuenta: c.id, moneda: c.moneda, det: x.det, imp: x.imp });
     }
@@ -745,7 +761,7 @@ function conciliarSemana(archivos, sem) {
     const h = hojas[c.id]; if (!h) continue;
     const meses = [...new Set([desde.slice(0, 7), hasta.slice(0, 7)])];
     copiar[c.id] = {
-      filas: h.filas.filter(x => x.f >= desde && x.f <= hasta).map(x => ({ r: x.r, f: x.f, tipo: x.tipo, det: x.det, deb: x.deb, cred: x.cred, nota: x.nota })),
+      filas: h.filas.filter(x => x.f >= corte(c.id)[0] && x.f <= corte(c.id)[1]).map(x => ({ r: x.r, f: x.f, tipo: x.tipo, det: x.det, deb: x.deb, cred: x.cred, nota: x.nota })),
       resumen: Object.fromEntries(meses.map(m => [m, (h.resumen[m] || []).map(x => ({ r: x.r, det: x.det, fDeb: String(x.fDeb ?? ''), fCred: String(x.fCred ?? '') }))])),
     };
   }
