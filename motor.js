@@ -362,7 +362,7 @@ function conciliarCuenta(cta, ext, hoja, sem) {
   // renglones del archivo candidatos: de unos días antes de la semana hasta el jueves
   // (lo que está antes del "Saldo ok" de la semana anterior ya se concilió: no se vuelve a cruzar)
   const mkAnt = (hoja ? hoja.marcadores : []).filter(x => x.f === sumarDias(desde, -1)).pop();
-  const filas = filasTodas.filter(x => x.f >= sumarDias(desde, -7) && x.f <= hasta && (!mkAnt || x.r > mkAnt.r || x.f >= desde)).map(x => ({ ...x, usada: false }));
+  const filas = filasTodas.filter(x => x.f >= sumarDias(desde, -7) && x.f <= hasta && (x.f >= desde || (mkAnt && x.r > mkAnt.r))).map(x => ({ ...x, usada: false }));
   const resumenDe = (mes) => (hoja && hoja.resumen[mes]) || [];
   // 1) grupos: solo si la hoja tiene el renglón del mes para ese concepto
   const grupos = {};
@@ -439,7 +439,8 @@ function conciliarCuenta(cta, ext, hoja, sem) {
   const idItem = (tipo, f, i, n) => `${cta.id}:${tipo}:${f}:${cent(i)}:${n}`;
   let pendFilas = () => filas.filter(x => !x.usada && x.f >= desde && x.f <= hasta);
   for (const f of pendFilas()) {
-    const cand = pend.filter(m => Math.sign(m.i) === Math.sign(f.imp) && Math.abs(diasEntre(f.f, m.f)) <= 3);
+    // los depósitos en efectivo solo pueden sumar un renglón de depósitos: cada uno es de un local
+    const cand = pend.filter(m => Math.sign(m.i) === Math.sign(f.imp) && Math.abs(diasEntre(f.f, m.f)) <= 3 && (!RE_DEP_BANCO.test(sinAc(m.c)) || RE_DEP.test(f.det)));
     const s = buscarSuma(cand.map(m => ({ ...m, imp: m.i })), f.imp);
     if (s) {
       usar(f); const ks = new Set(s.map(x => x.k)); pend = pend.filter(m => !ks.has(m.k));
@@ -448,7 +449,7 @@ function conciliarCuenta(cta, ext, hoja, sem) {
   }
   resto = [];
   for (const m of pend) {
-    const cand = filas.filter(x => !x.usada && Math.sign(x.imp) === Math.sign(m.i) && Math.abs(diasEntre(x.f, m.f)) <= 3);
+    const cand = filas.filter(x => !x.usada && Math.sign(x.imp) === Math.sign(m.i) && Math.abs(diasEntre(x.f, m.f)) <= 3 && (!RE_DEP.test(x.det) || RE_DEP_BANCO.test(sinAc(m.c))));
     const s = buscarSuma(cand, m.i);
     if (s) { s.forEach(usar); revisar.push({ id: idItem('suma2', m.f, m.i, s.length), tipo: 'suma', titulo: `Un movimiento del banco, ${s.length} renglones`, banco: [{ f: m.f, c: m.c, i: m.i }], archivo: s.map(x => ({ r: x.r, f: x.f, det: x.det, i: x.imp, tipo: x.tipo })), dif: 0 }); }
     else resto.push(m);
@@ -478,7 +479,7 @@ function conciliarCuenta(cta, ext, hoja, sem) {
     let elegido = null, tipo = null;
     for (const x of cand) {
       const d = Math.abs(m.i - x.imp), base = Math.abs(m.i);
-      const comexFila = /COMEX|EXTERIOR|CARTA DE CR|FIMPO|FINANCIAMIENTO/i.test(sinAc(x.det));
+      const comexFila = /\bCOMEX|EXTERIOR|CARTA DE CR|FIMPO|FINANCIAMIENTO/i.test(sinAc(x.det));
       if ((esComex || comexFila) && Math.abs(m.i) >= Math.abs(x.imp) && d <= base * 0.25) { elegido = x; tipo = 'comex'; break; }
       if (!esComex && !/AFIP|PROVEED|TRF |HABERES|SERV/.test(sinAc(m.c)) && /PRESTAMO|LEASING|CUOTA/i.test(sinAc(x.det)) && d <= base * 0.3) { elegido = x; tipo = 'cuota'; break; }
     }
@@ -609,7 +610,7 @@ function contextoPropuestas({ hojas, extractos, recibos, pagos, cartera, usadosR
   // descripciones ya usadas, para sugerir al escribir
   const ds = new Map();
   for (const x of Object.values(hojas)) for (const f of x.filas) { if (!f.det || /^\d+$/.test(f.tipo) || f.f < sumarDias(desde, -200) || RE_DEP.test(f.det) || /CHEQ/.test(sinAc(f.det))) continue; const k = sinAc(f.det), o = ds.get(k) || [f.det, f.tipo, 0, '']; o[2]++; if (f.f > o[3]) o[3] = f.f; ds.set(k, o); }
-  px.descripciones = [...ds.values()].sort((a, b) => b[3].localeCompare(a[3])).slice(0, 900).map(x => x.slice(0, 3));
+  px.descripciones = [...new Set([...[...ds.values()].sort((a, b) => b[2] - a[2]).slice(0, 700), ...[...ds.values()].sort((a, b) => b[3].localeCompare(a[3])).slice(0, 500)])].map(x => x.slice(0, 3));
   // CUIT ya conocidos: los movimientos de esta semana que sí tienen renglón
   for (const c of cuentas) for (const p of (c.pares || [])) {
     if (!p.det || p.como === 'anula' || p.como === 'cheque') continue;
@@ -882,7 +883,7 @@ function fotoLibro(datos) {
 }
 
 const RE_DEP_BANCO = /^(DEP\.? ?EFVO|DEPOSITO EN EFECTIVO|DEPOSITO EFVO|DEPOSITO POR CAJA|DEPOSITO AUT|DEP\.? ?INTER|EFECTIVO$)/;
-const Motor = { VERSION: '1.4.2', RE_DEP_BANCO, leerRecibos, leerPagos, leerCartera, leerEmitidos, proponer, contextoPropuestas, aprender, cuitDe, CUENTAS, fotoLibro, cruzarDepositos, nombreDep, RE_DEP, cuentaPorId, NOMBRE_CAT, CATS_COMEX, leerArchivo, leerExtracto, leerHoja, conciliarCuenta, conciliarSemana, semanaPorDefecto, categoria, renglonDe, num, fecha, sumarDias, diasEntre, cent, r2 };
+const Motor = { VERSION: '1.5.0', RE_DEP_BANCO, leerRecibos, leerPagos, leerCartera, leerEmitidos, proponer, contextoPropuestas, aprender, cuitDe, CUENTAS, fotoLibro, cruzarDepositos, nombreDep, RE_DEP, cuentaPorId, NOMBRE_CAT, CATS_COMEX, leerArchivo, leerExtracto, leerHoja, conciliarCuenta, conciliarSemana, semanaPorDefecto, categoria, renglonDe, num, fecha, sumarDias, diasEntre, cent, r2 };
 if (typeof module === 'object' && module.exports) module.exports = Motor;
 else raiz.Motor = Motor;
 })(typeof window !== 'undefined' ? window : globalThis);
