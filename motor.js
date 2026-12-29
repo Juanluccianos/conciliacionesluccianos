@@ -653,7 +653,7 @@ function proponer(id, m, px) {
   if (/0589350/.test(T)) return P('Crédito transferencia Cuenta DNI', '', 'Cuenta propia');
   if (id === 'bapro_dni' && /0053665/.test(T)) return P('Banco Provincia Franchris', '-', 'Cuenta propia');
   if (/DELIVERY HERO/.test(T)) return /DELIVERY HERO FI/.test(T) ? P('PagosYa', '', 'Concepto del banco') : P('DELIVERY HERO E-COMMERCE S.A.- PEYA MARKET FLOW', 'R', 'Concepto del banco');
-  if (/DEB LOTE/.test(C)) return P('Sueldos', '', 'Acreditación de haberes', false);
+  if (/DEB LOTE/.test(C)) return P(detHaberes(m.f), '', 'Haberes, según la fecha', false);
   if (q === CUIT_PROPIO || /FRANCHRIS2010|MACRONLINE|CUENTA PROPIA|MISMO TIT|MIS TIT|DNET CREDITO/.test(T)) {
     if (/EFECTIVO|DEP\.INTER|POR CAJA|EFVO/.test(C)) return P('Deposito en efectivo - Ver Local', '', 'Depósito en efectivo', false);
     const otras = [0, 1].map(t => Object.entries(px.extractos).filter(([o, e]) => o !== id && PROPIA[o] && e.movs.some(x => cent(x.i) === -cent(m.i) && Math.abs(diasEntre(x.f, m.f)) <= t))).find(l => l.length) || Object.entries(px.hojas).filter(([o, h]) => o !== id && PROPIA[o] && h.filas.some(x => cent(x.imp) === -cent(m.i) && Math.abs(diasEntre(x.f, m.f)) <= 1 && /FRANCHRIS/.test(sinAc(x.det)))), otra = otras[0];
@@ -688,7 +688,7 @@ function proponer(id, m, px) {
     if (rs.length === 1) return P(nom || nroRecCliente(rs[0].cliente), 'R', nom ? `Recibo ${rs[0].nro}: mismo importe, otro nombre` : `Recibo ${rs[0].nro}: mismo importe`, false);
     return P(nom, nom ? 'R' : '', nom ? 'Nombre que trae el banco' : 'El banco no trae el nombre', false);
   }
-  if (/HABERES|REMUNERACION/.test(C)) return P('Sueldos', '', 'Acreditación de haberes', false);
+  if (/HABERES|REMUNERACION/.test(C)) return P(detHaberes(m.f), '', 'Haberes, según la fecha', false);
   // servicios con débito automático
   if (/DEB\. ?AUTOM|CAMUZZI|OSDE/.test(T)) { const base = nom || C.split(' ')[0]; const h = px.hist.filter(x => x.signo < 0 && igualPal(palNom(x.det)[0] || '', palNom(base)[0] || '-')).sort((a, b) => b.n - a.n)[0]; return h ? P(h.det, h.tipo, 'Ya figura en el archivo') : P(base, '', 'Nombre que trae el banco', false); }
   // proveedores: orden de pago con el mismo importe
@@ -698,6 +698,63 @@ function proponer(id, m, px) {
   if (ap) return ap.varios ? elegir() : P(ap.det, ap.tipo, 'Mismo CUIT que otro pago');
   if (ops.length === 1) return P(nom || ops[0].prov, 'OP', `Orden de pago ${ops[0].nro}: mismo importe, otro nombre`, false);
   return P(nom, nom && /PROVEED/.test(C) ? 'OP' : '', nom ? 'Nombre que trae el banco' : 'El banco no trae el nombre', false);
+}
+
+// Qué son los haberes según la fecha: aguinaldo (junio y diciembre), sueldo del mes anterior o anticipo
+const ES_HABERES = (c) => /HABERES|REMUNERACION|DEB LOTE/.test(sinAc(c));
+const MES3 = ['ene', 'feb', 'mar', 'abr', 'may', 'jun', 'jul', 'ago', 'sep', 'oct', 'nov', 'dic'];
+function detHaberes(f) {
+  const [a, m, d] = String(f).split('-').map(Number);
+  if (m === 12 && d >= 15 && d <= 24) return `SAC 2º ${a}`;
+  if (m === 6 && d >= 15) return `SAC 1º ${a}`;
+  const mes = (y, x) => `${String(x).padStart(2, '0')}-${y}`;
+  if (d <= 10) return `Sueldos ${m === 1 ? mes(a - 1, 12) : mes(a, m - 1)}`;
+  if (d >= 28) return `Sueldos ${mes(a, m)}`;
+  return d >= 19 ? `Anticipos sueldos ${MES3[m - 1]}-${a}` : `Sueldos ${MES3[m - 1]}-${a}`;
+}
+// Los haberes de un día que no tienen renglón van juntos, en un solo renglón
+function juntarHaberes(id, l) {
+  const g = new Map(), out = [];
+  for (const it of l) { const b = it.banco[0]; if (it.tipo === 'sin_renglon' && b.i < 0 && ES_HABERES(b.c) && !it.varios) { if (!g.has(b.f)) g.set(b.f, []); g.get(b.f).push(it); } else out.push(it); }
+  for (const [f, xs] of g) {
+    if (xs.length === 1) { out.push(xs[0]); continue; }
+    const t = r2(xs.reduce((a, it) => a + it.banco[0].i, 0));
+    out.push({ id: [id, 'haberes', f, Math.abs(cent(t)), xs.length].join(':'), tipo: 'sin_renglon', varios: xs.length, titulo: 'Haberes sin renglón en el archivo', banco: [{ f, c: `${xs[0].banco[0].c} (${xs.length} acreditaciones)`, i: t }], archivo: [], dif: t });
+  }
+  return out;
+}
+// Repaso de una semana ya guardada con las reglas de hoy, sin volver a subir los archivos: se desarman los cruces dudosos
+// y se vuelve a cruzar lo que había quedado de los dos lados.
+function repasar(id, revisar, { desde, fin, fijo = () => false }) {
+  const ES_PREST = /PREST|PMO|UG-DEBITO|CUOTA|LEASING|BICE/, quedan = []; let pend = [], filas = [], nro = 0, fuera = 0;
+  const sinRen = (b) => ({ id: [id, 'sinren', b.f, Math.abs(cent(b.i)), 'r' + nro++].join(':'), tipo: 'sin_renglon', titulo: 'Movimiento del banco sin renglón', banco: [b], archivo: [], dif: b.i });
+  const abrir = (it) => { for (const b of it.banco) pend.push(sinRen(b)); for (const a of it.archivo) if (a.f >= desde) filas.push(a); };
+  for (const it of revisar) {
+    const b = it.banco[0], a = it.archivo[0];
+    if (fijo(it.id)) quedan.push(it); // ya lo resolvió una persona
+    else if (it.tipo === 'sin_renglon') pend.push(it);
+    else if (it.tipo === 'sin_banco') filas.push(a);
+    else if (it.tipo === 'suma' && it.banco.some(x => RE_DEP_BANCO.test(sinAc(x.c))) && it.archivo.some(x => !RE_DEP.test(x.det))) abrir(it);
+    else if (it.tipo === 'comex' && (/INTERES/.test(sinAc(b.c)) || !/\bCOMEX|EXTERIOR|CARTA DE CR|FIMPO|FINANCIAMIENTO/i.test(sinAc(a.det)))) abrir(it);
+    else if (it.tipo === 'cuota' && !it.centavos && !(ES_PREST.test(sinAc(b.c)) && ES_PREST.test(sinAc(a.det)))) abrir(it);
+    else if (it.tipo === 'cheque' && b.f > fin) continue;
+    else if (it.tipo === 'cuota' && !it.centavos && Math.abs(it.dif) < 1) quedan.push({ ...it, centavos: true, titulo: 'Renglón con centavos de diferencia' });
+    else quedan.push(it);
+  }
+  // renglones posteriores al último día del extracto: todavía no se pueden controlar
+  filas = filas.filter(a => { if (a.f <= fin) return true; fuera += a.i; return false; });
+  const usada = new Set(), libres = (m, dias, f) => filas.filter(a => !usada.has(a) && Math.sign(a.i) === Math.sign(m.i) && Math.abs(diasEntre(a.f, m.f)) <= dias && f(a)).sort((x, y) => Math.abs(x.i - m.i) - Math.abs(y.i - m.i) || Math.abs(diasEntre(x.f, m.f)) - Math.abs(diasEntre(y.f, m.f)));
+  const cruzar = (f) => { pend = pend.filter(it => !f(it, it.banco[0])); };
+  cruzar((it, m) => { const a = libres(m, 5, x => cent(x.i) === cent(m.i))[0]; if (a) usada.add(a); return !!a; });
+  const cuota = (m, a, cts) => { usada.add(a); quedan.push({ id: [id, 'cuota', m.f, Math.abs(cent(m.i)), 1].join(':'), tipo: 'cuota', ...(cts ? { centavos: true } : {}), titulo: cts ? 'Renglón con centavos de diferencia' : 'Cuota con otro importe', banco: [m], archivo: [a], dif: r2(m.i - a.i) }); return true; };
+  cruzar((it, m) => { const a = Math.abs(m.i) > 1000 && libres(m, 3, x => Math.abs(x.i - m.i) < 1)[0]; return a ? cuota(m, a, true) : false; });
+  for (const a of filas) { // los haberes del día suman un renglón (sueldos o SAC)
+    if (usada.has(a)) continue; const c = pend.filter(it => ES_HABERES(it.banco[0].c) && it.banco[0].f === a.f);
+    if (c.length > 1 && cent(c.reduce((t, it) => t + it.banco[0].i, 0)) === cent(a.i)) { usada.add(a); pend = pend.filter(it => !c.includes(it)); quedan.push({ id: [id, 'suma', a.f, Math.abs(cent(a.i)), c.length].join(':'), tipo: 'suma', titulo: `${c.length} movimientos del banco, un renglón`, banco: c.map(it => it.banco[0]), archivo: [a], dif: 0 }); }
+  }
+  cruzar((it, m) => { if (!ES_PREST.test(sinAc(m.c))) return false; const a = libres(m, 5, x => /PRESTAMO|LEASING|CUOTA/.test(sinAc(x.det)) && Math.abs(x.i - m.i) <= Math.abs(x.i) * 0.3)[0]; return a ? cuota(m, a) : false; });
+  for (const a of filas) if (!usada.has(a)) quedan.push({ id: [id, 'sinbanco', a.f, Math.abs(cent(a.i)), a.r].join(':'), tipo: 'sin_banco', titulo: 'Renglón del archivo sin movimiento en el banco', banco: [], archivo: [a], dif: -a.i });
+  return { revisar: juntarHaberes(id, [...quedan, ...pend]), fuera: r2(fuera) };
 }
 
 function conciliarSemana(archivos, sem) {
@@ -727,6 +784,7 @@ function conciliarSemana(archivos, sem) {
     } catch (e) { avisos.push(`${c.nombre}: no se pudo leer ${a.nombre} (${e.message})`); continue; }
     extractos[c.id] = ext;
     const r = conciliarCuenta(c, ext, hojas[c.id], semC);
+    r.revisar = juntarHaberes(c.id, r.revisar);
     if (semC.hasta !== hasta) r.hasta = semC.hasta;
     if (semC.desde !== desde) r.desde = semC.desde;
     r.archivo = a.nombre; r.rango = [ext.primera, ext.ultima];
@@ -906,7 +964,7 @@ function fotoLibro(datos) {
 }
 
 const RE_DEP_BANCO = /^(DEP\.? ?EFVO|DEPOSITO EN EFECTIVO|DEPOSITO EFVO|DEPOSITO POR CAJA|DEPOSITO AUT|DEP\.? ?INTER|EFECTIVO$)/;
-const Motor = { VERSION: '1.5.1', faltaClasificar, claveDe, RE_DEP_BANCO, leerRecibos, leerPagos, leerCartera, leerEmitidos, proponer, contextoPropuestas, aprender, cuitDe, CUENTAS, fotoLibro, cruzarDepositos, nombreDep, RE_DEP, cuentaPorId, NOMBRE_CAT, CATS_COMEX, leerArchivo, leerExtracto, leerHoja, conciliarCuenta, conciliarSemana, semanaPorDefecto, categoria, renglonDe, num, fecha, sumarDias, diasEntre, cent, r2 };
+const Motor = { VERSION: '1.6.0', repasar, detHaberes, ES_HABERES, faltaClasificar, claveDe, RE_DEP_BANCO, leerRecibos, leerPagos, leerCartera, leerEmitidos, proponer, contextoPropuestas, aprender, cuitDe, CUENTAS, fotoLibro, cruzarDepositos, nombreDep, RE_DEP, cuentaPorId, NOMBRE_CAT, CATS_COMEX, leerArchivo, leerExtracto, leerHoja, conciliarCuenta, conciliarSemana, semanaPorDefecto, categoria, renglonDe, num, fecha, sumarDias, diasEntre, cent, r2 };
 if (typeof module === 'object' && module.exports) module.exports = Motor;
 else raiz.Motor = Motor;
 })(typeof window !== 'undefined' ? window : globalThis);

@@ -324,7 +324,18 @@ const CUENTAS = window.Motor.CUENTAS;
 const nombreCta = (id) => (CUENTAS.find(c => c.id === id) || {}).nombre || id;
 const monedaCta = (id) => (CUENTAS.find(c => c.id === id) || {}).moneda || 'ARS';
 const G = () => (S.sem && S.sem.partes && S.sem.partes.general) || null;
-const ctaDatos = (id) => (S.sem && S.sem.partes && S.sem.partes['cta:' + id]) || null;
+// Una semana conciliada con reglas anteriores se repasa sola con las de hoy (sin volver a subir los archivos)
+const repasadas = new WeakMap();
+function alDia(id, c) {
+  const g = S.sem.partes.general || {};
+  if (g.motor === window.Motor.VERSION || c.sinExtracto || !c.revisar || S.sem.semana.libro_version) return c;
+  if (repasadas.has(c)) return repasadas.get(c);
+  const hasta = S.sem.semana.hasta, ult = c.hasta || (c.rango && c.rango[1]), corta = !!(ult && ult < hasta && ult >= S.sem.semana.desde && (g.avisos || []).some(a => a.startsWith(CUENTAS.find(x => x.id === id).nombre + ':')));
+  const fin = c.hasta || (corta ? ult : hasta), r = window.Motor.repasar(id, c.revisar, { desde: c.desde || S.sem.semana.desde, fin, fijo: (x) => !!S.sem.decisiones[x] }), k = c.control || {};
+  const n = { ...c, revisar: r.revisar, ...(fin < hasta ? { hasta: fin } : {}), control: { ...k, filasSemana: r2((k.filasSemana || 0) - r.fuera), filasDesdeMarca: k.filasDesdeMarca == null ? k.filasDesdeMarca : r2(k.filasDesdeMarca - r.fuera) } };
+  repasadas.set(c, n); return n;
+}
+const ctaDatos = (id) => { const c = S.sem && S.sem.partes && S.sem.partes['cta:' + id]; return c ? alDia(id, c) : null; };
 const decMano = (item) => (S.sem && S.sem.decisiones && S.sem.decisiones[item]) || null;
 // Lo que resolvió una persona y, si no hay nada, lo que la app carga sola
 const dec = (item) => decMano(item) || (/^(dep|cf|rec):/.test(item) ? null : cargaSola().get(item) || null);
@@ -348,7 +359,7 @@ function resolverSola(it) {
   if (it.tipo === 'suma') return it.banco.length > 1 && Math.abs(it.dif) < 0.01 && new Set(it.banco.map(x => x.c)).size === 1 ? ok({ accion: 'ok' }) : null;
   if (it.tipo !== 'sin_renglon' || !b) return null;
   const p = propuesta(it), C = normal(b.c);
-  if (b.i < 0 && !p.seguro && (/haberes|remuneracion|deb lote/.test(C) || (!p.det && Math.abs(b.i) >= LIMITE_EGRESO))) return null;
+  if (b.i < 0 && !p.seguro && (window.Motor.ES_HABERES(b.c) || (!p.det && Math.abs(b.i) >= LIMITE_EGRESO))) return null;
   const cuit = window.Motor.cuitDe(b.c + ' ' + (b.d || ''));
   const det = p.det || (b.i > 0 && /^(credin|transf|- ref|\d+ - numero de op)/.test(C) ? `Transferencia recibida${cuit ? ' - CUIT ' + cuit : ''}` : '') || (b.i > 0 && RE_DEP_BANCO.test(b.c) ? 'Deposito en efectivo - Ver Local' : String(b.c).replace(/\s+/g, ' ').trim().slice(0, 80));
   return ok({ accion: 'renglon', det, tipo: p.tipo || '', nota: '' }, { duda: !p.seguro, clasificar: window.Motor.faltaClasificar(b, p), por: p.por, ops: p.ops });
@@ -883,7 +894,7 @@ function tarjetaRev(it) {
     case 'comex': ayuda = `El banco debitó ${m$(Math.abs(it.dif), mon)} más que el renglón. Con la liquidación, abrí la diferencia en comisiones, IVA y percepciones.`; acciones = `<button class="btn btn-acento" data-abrir="${esc(it.id)}">${ICO.doc}Abrir con la liquidación</button>`; break;
     case 'cuota': ayuda = `El banco debitó ${m$(it.banco[0].i, mon)} y el renglón dice ${m$(it.archivo[0].i, mon)}. Al confirmar, el renglón toma el importe del banco y se anota el importe original al lado.`; acciones = `<button class="btn btn-acento" data-ok="${esc(it.id)}">${ICO.check}Confirmar</button>`; break;
     case 'sin_renglon': ayuda = it.banco[0].i < 0 ? 'Salió del banco y no está en el archivo de tesorería. Hay que indicar qué es para que se sume.' : 'No hay ningún renglón del archivo con este importe. Se carga el detalle para que se sume al archivo.'; acciones = `<button class="btn btn-acento" data-renglon="${esc(it.id)}">${ICO.plus}Cargar renglón</button>`;
-      { const pr = propuesta(it); if (pr.det && pr.seguro) { ayuda = `${pr.por}. Al confirmar se carga como “${(pr.tipo ? pr.tipo + ' · ' : '') + pr.det}”.`; acciones = `<button class="btn btn-acento" data-propok="${esc(it.id)}">${ICO.check}Cargar renglón</button><button class="btn" data-renglon="${esc(it.id)}">${ICO.plus}Otro detalle</button>`; } } break;
+      { const pr = propuesta(it); if (pr.det && (pr.seguro || window.Motor.ES_HABERES(it.banco[0].c))) { ayuda = `${pr.por}. Al confirmar se carga como “${(pr.tipo ? pr.tipo + ' · ' : '') + pr.det}”.`; acciones = `<button class="btn btn-acento" data-propok="${esc(it.id)}">${ICO.check}Cargar renglón</button><button class="btn" data-renglon="${esc(it.id)}">${ICO.plus}Otro detalle</button>`; } } break;
     case 'sin_banco': ayuda = 'Este renglón del archivo no tiene movimiento en el banco en la semana. Revisá si se cargó con otro importe o si todavía no se debitó.'; acciones = `<button class="btn" data-visto="${esc(it.id)}">${ICO.check}Revisado: queda pendiente</button>`; break;
     case 'cheque': ayuda = 'Está en el listado de cheques emitidos del banco pero no en el archivo de tesorería.'; acciones = `<button class="btn" data-visto="${esc(it.id)}">${ICO.check}Revisado</button>`; break;
   }
@@ -983,7 +994,7 @@ function vRevisar(el) {
     : l.length ? l.slice(0, max).map(tarjetaRev).join('') + (l.length > max ? `<div class="acciones" style="justify-content:center"><button class="btn" id="rev-mas">Ver más (${ent(l.length - max)})</button></div>` : '')
     : f === 'rev' ? vacio('Nada para revisar', 'La semana está resuelta.') : vacio('Todavía no se resolvió nada a mano');
   el.innerHTML = `<div class="encabezado"><div><h1>Para revisar</h1><p>${AYUDA[f]}</p></div></div>
-    ${rev.length + sola.length && puede && G().motor !== window.Motor.VERSION ? `<a class="panel panel-pad aviso-borrador" href="#/extractos">${ICO.refresh}<span><b>Esta semana se concilió con una versión anterior de la app.</b> Conviene volver a conciliarla: reconoce más nombres y los saldos quedan bien. Lo que ya se resolvió no se pierde.</span>${ICO.arrow}</a>` : ''}
+    ${rev.length + sola.length && puede && G().motor !== window.Motor.VERSION ? `<a class="panel panel-pad aviso-borrador" href="#/extractos">${ICO.refresh}<span><b>La app mejoró desde que se concilió esta semana.</b> Lo que está en pantalla ya se repasó con las reglas nuevas. Al volver a conciliar con los archivos reconoce más nombres de clientes.</span>${ICO.arrow}</a>` : ''}
     ${difs.map(c => { const k = controlSaldo(c.id); return `<a class="panel panel-pad aviso-borrador aviso-rojo" href="#/cuenta/${c.id}">${ICO.alert}<span><b>${esc(c.nombre)} · diferencia de saldo de ${m$(k.dif, c.moneda)}.</b> ${k.inicial && Math.abs(k.dif - k.inicial) < 0.01 ? 'Ya venía de semanas anteriores: los movimientos de esta semana cierran.' : k.modo === 'cerrado' ? 'El “Saldo ok” del archivo no coincide con el extracto.' : 'Con lo conciliado, el saldo del archivo no llega al del extracto.'}</span>${ICO.arrow}</a>`; }).join('')}
     ${segBtns([['rev', 'Para revisar', rev.length], ['clas', 'Para clasificar', clas.length], ['sola', 'Cargados por la app', sola.length], ['hechos', 'Resueltos a mano', hechos.length]], f, 'frev')}
     ${cuerpo}`;
@@ -1629,7 +1640,7 @@ async function fotoArchivo() {
   const p = (async () => {
     const bytes = await bytesVersion(v);
     const ctas = await new Promise((ok, mal) => {
-      const w = new Worker('foto.js?v=1.5.1');
+      const w = new Worker('foto.js?v=1.6.0');
       w.onmessage = (e) => { w.terminate(); e.data.ok ? ok(e.data.ctas) : mal(new Error(e.data.error)); };
       w.onerror = () => { w.terminate(); mal(new Error('No se pudo leer el archivo de tesorería.')); };
       w.postMessage(bytes);
